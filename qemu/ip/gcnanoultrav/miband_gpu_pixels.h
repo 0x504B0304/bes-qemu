@@ -9,10 +9,15 @@
  * BGRA5658 appends alpha. Three-byte formats encode pitch in four-byte units.
  * These encodings are verified against reference's target converter and the
  * VGLite target converter. A8 stores only the composited alpha channel. */
+static inline bool miband_gpu_alpha_only(uint32_t format)
+{
+    return format == 0x100 || format == 0x106;
+}
+
 static inline unsigned miband_gpu_pixel_bytes(uint32_t format)
 {
     switch (format) {
-    case 0x106: return 1;
+    case 0x100: case 0x106: return 1;
     case 0x101: case 0x105: return 2;
     case 0x109: case 0x10a: return 3;
     case 0x103: return 4;
@@ -44,7 +49,7 @@ static inline uint32_t miband_gpu_pixel_read(const uint8_t *pixel,
                                              uint32_t format)
 {
     uint32_t b, g, r, a;
-    if (format == 0x106) {
+    if (miband_gpu_alpha_only(format)) {
         return (uint32_t)pixel[0] << 24;
     }
     if (format == 0x105) {
@@ -75,7 +80,7 @@ static inline uint32_t miband_gpu_pixel_read(const uint8_t *pixel,
 static inline void miband_gpu_pixel_write(uint8_t *pixel, uint32_t format,
                                           uint32_t color)
 {
-    if (format == 0x106) {
+    if (miband_gpu_alpha_only(format)) {
         pixel[0] = color >> 24;
         return;
     }

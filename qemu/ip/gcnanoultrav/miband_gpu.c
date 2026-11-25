@@ -541,6 +541,7 @@ static void gpu_dump_draw_inputs(MiBandGpu *gpu, const uint8_t *data,
 }
 
 typedef enum GpuSourceKind {
+    GPU_SOURCE_A8_POINT,
     GPU_SOURCE_A8_LINEAR,
     GPU_SOURCE_INDEX4_POINT,
     GPU_SOURCE_INDEX8_POINT,
@@ -572,6 +573,11 @@ static bool gpu_source_layout(MiBandGpu *gpu, uint32_t format,
     }
     *memory_stride = register_stride;
     switch (format) {
+    case 0x01000102:
+        /* Q65 composites its offscreen app-label masks with POINT. */
+        *kind = GPU_SOURCE_A8_POINT;
+        bytes = 1;
+        break;
     case 0x01010102:
         /* VGLite A8 (2), LINEAR (0x10000), source premultiply.
          * reference uses this for MULTIPLY-coloured glyph rectangles. */
@@ -601,8 +607,8 @@ static bool gpu_source_layout(MiBandGpu *gpu, uint32_t format,
         bytes = 4;
         break;
     case 0x01011107:
-        /* The captured LINEAR paint is a single opaque BGRA ramp with PAD.
-         * Multi-row and translucent ramps have no draw-time evidence yet. */
+        /* Firmware uses single-row premultiplied BGRA ramps with PAD,
+         * including translucent ramps for the Q65 settings picker. */
         if (height != 1) {
             return false;
         }
@@ -650,8 +656,7 @@ static bool gpu_source_layout(MiBandGpu *gpu, uint32_t format,
     return (uint64_t)*memory_stride >= (uint64_t)width * bytes;
 }
 
-static bool gpu_source_content_supported(MiBandGpu *gpu, const uint8_t *source,
-                                          uint32_t width, GpuSourceKind kind)
+static bool gpu_source_state_supported(MiBandGpu *gpu, GpuSourceKind kind)
 {
     static const unsigned affine_states[] = {
         0xa18, 0xa19, 0xa1c, 0xa1d, 0xa20, 0xa21,
@@ -666,13 +671,6 @@ static bool gpu_source_content_supported(MiBandGpu *gpu, const uint8_t *source,
     for (i = 0; i < ARRAY_SIZE(affine_states); i++) {
         if (!isfinite(gpu_float(gpu->states[affine_states[i]]))) {
             return false;
-        }
-    }
-    if (kind == GPU_SOURCE_BGRA8888_LINEAR_PAD) {
-        for (i = 0; i < width; i++) {
-            if (source[(size_t)i * 4 + 3] != 255) {
-                return false;
-            }
         }
     }
     if (kind == GPU_SOURCE_BGR888_GAUSSIAN) {
@@ -705,7 +703,7 @@ static uint32_t gpu_source_sample(MiBandGpu *gpu, const uint8_t *src,
         return miband_gpu_pixel_read(src + (size_t)y * stride + (size_t)x * 2,
                                     0x105);
     }
-    if (kind == GPU_SOURCE_A8_LINEAR) {
+    if (kind == GPU_SOURCE_A8_POINT || kind == GPU_SOURCE_A8_LINEAR) {
         unsigned alpha = src[(size_t)y * stride + x];
         return alpha * 0x01010101u;
     }
@@ -757,7 +755,8 @@ static uint32_t gpu_sample_source(MiBandGpu *gpu, const uint8_t *src,
                                   GpuSourceKind kind)
 {
     bool pad = kind == GPU_SOURCE_BGRA8888_LINEAR_PAD;
-    bool point = kind == GPU_SOURCE_INDEX4_POINT ||
+    bool point = kind == GPU_SOURCE_A8_POINT ||
+                 kind == GPU_SOURCE_INDEX4_POINT ||
                  kind == GPU_SOURCE_INDEX8_POINT ||
                  kind == GPU_SOURCE_BGRA8888_POINT ||
                  kind == GPU_SOURCE_BGR888_POINT ||
@@ -875,10 +874,13 @@ static bool gpu_paint_state_supported(MiBandGpu *gpu, bool rectangle)
         return mode == 0x10000102 || (mode & ~0x80u) == 0x10001101 ||
                (mode & ~0x80u) == 0x10001001 ||
                (mode & ~0x80u) == 0x10002101 ||
-               (mode == 0x00002181 && gpu->states[0xa25] == 0x01010102);
+               (mode == 0x00002181 &&
+                (gpu->states[0xa25] == 0x01000102 ||
+                 gpu->states[0xa25] == 0x01010102));
     }
     return mode == 0x10000102 || mode == 0x10000402 ||
-           mode == 0x10001102 || mode == 0x10002102;
+           mode == 0x10001102 || mode == 0x10002102 ||
+           (mode == 0x00002102 && gpu->states[0xa25] == 0x01000102);
 }
 
 static unsigned gpu_paint_pixel(MiBandGpu *gpu, uint8_t *pixel,
@@ -900,7 +902,7 @@ static unsigned gpu_paint_pixel(MiBandGpu *gpu, uint8_t *pixel,
     destination = miband_gpu_pixel_read(packed, format);
     stl_le_p(channels, destination);
     pixel = channels;
-    pixel_bytes = (format == 0x103 || format == 0x10a || format == 0x105 || format == 0x106) ? 4 : 3;
+    pixel_bytes = (format == 0x103 || format == 0x10a || format == 0x105 || miband_gpu_alpha_only(format)) ? 4 : 3;
     if ((mode & 0x7000) == 0x2000) {
         uint32_t modifier = gpu_register_color(gpu->states[0xa02]);
         uint32_t multiplied = 0;
@@ -972,7 +974,7 @@ static void gpu_paint_setup(MiBandGpu *gpu, GpuPaint *paint)
     paint->blend = mode & 0xf00;
     paint->multiply = (mode & 0x7000) == 0x2000;
     paint->channels = (format == 0x103 || format == 0x10a ||
-                       format == 0x105 || format == 0x106) ? 4 : 3;
+                       format == 0x105 || miband_gpu_alpha_only(format)) ? 4 : 3;
 }
 
 static inline uint32_t gpu_paint_source(const GpuPaint *paint, uint32_t source)
@@ -1041,6 +1043,7 @@ gpu_paint_blend(const GpuPaint *paint, uint32_t format, uint8_t *packed,
     case 0x101: { const uint32_t fmt = 0x101; __VA_ARGS__; break; }         \
     case 0x103: { const uint32_t fmt = 0x103; __VA_ARGS__; break; }         \
     case 0x105: { const uint32_t fmt = 0x105; __VA_ARGS__; break; }         \
+    case 0x100: { const uint32_t fmt = 0x100; __VA_ARGS__; break; }         \
     case 0x106: { const uint32_t fmt = 0x106; __VA_ARGS__; break; }         \
     case 0x109: { const uint32_t fmt = 0x109; __VA_ARGS__; break; }         \
     case 0x10a: { const uint32_t fmt = 0x10a; __VA_ARGS__; break; }         \
@@ -1499,8 +1502,9 @@ static bool gpu_draw_path(MiBandGpu *gpu, const uint8_t *data, size_t length)
     if (!gpu_paint_state_supported(gpu, false)) {
         qemu_log_mask(LOG_UNIMP,
                       "miband GPU path rejected paint state "
-                      "mode=%08x global_alpha=%08x\n",
-                      gpu->states[0xa00], gpu->states[0xad1]);
+                      "mode=%08x global_alpha=%08x source_format=%08x\n",
+                      gpu->states[0xa00], gpu->states[0xad1],
+                      gpu->states[0xa25]);
         return false;
     }
     /* reference rounds a13's tessellation width to 224 for a 212-pixel RGB565
@@ -1593,13 +1597,12 @@ static bool gpu_draw_path(MiBandGpu *gpu, const uint8_t *data, size_t length)
             }
             return false;
         }
-        if (!gpu_source_content_supported(gpu, source, source_width,
-                                           source_kind)) {
+        if (!gpu_source_state_supported(gpu, source_kind)) {
             if (gpu_path_diag_enabled()) {
                 qemu_log_mask(LOG_UNIMP,
-                              "miband GPU pattern path reject gradient: "
+                              "miband GPU pattern path reject source state: "
                               "format=%08x address=%08x size=%ux%u "
-                              "reason=unverified-alpha-or-matrix\n",
+                              "reason=matrix-or-filter\n",
                               source_format, gpu->states[0xa29],
                               source_width, source_height);
                 gpu_path_diag_count++;
@@ -1930,12 +1933,12 @@ static bool gpu_blit_index8(MiBandGpu *gpu, const uint8_t *rectangle)
                       gpu->states[0xa29]);
         return false;
     }
-    if (!gpu_source_content_supported(gpu, source, sw, source_kind)) {
+    if (!gpu_source_state_supported(gpu, source_kind)) {
         if (gpu->acknowledged < 32) {
             qemu_log_mask(LOG_UNIMP,
-                          "miband GPU rectangle reject gradient: "
+                          "miband GPU rectangle reject source state: "
                           "format=%08x source=%08x "
-                          "reason=unverified-alpha-or-matrix\n",
+                          "reason=matrix-or-filter\n",
                           source_format, gpu->states[0xa29]);
         }
         return false;

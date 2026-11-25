@@ -100,26 +100,65 @@ class Best1700GpuQtest(unittest.TestCase):
                 self.assertEqual(q.read32(GPU + 0x10), 1)
 
     def test_a8_path_alpha_and_byte_stride(self):
+        for target_format in (0x100, 0x106):
+            with self.subTest(target_format=hex(target_format)):
+                q = self.machine
+                q.write(DESTINATION - 8, b'\xd3' * 8 + bytes((200,)) * 16 + b'\xd3' * 8)
+                # A half-opacity solid path covers only the centre 2x2. A8 must use
+                # one byte per pixel and retain all pixels outside the tessellation.
+                commands = b''.join(state(r, v) for r, v in (
+                    (0xA10, target_format), (0xA11, DESTINATION), (0xA12, 4),
+                    (0xA13, 4 | (4 << 16)), (0xA00, 0x10000102),
+                    (0xA02, 0x80402010), (0xA34, 0x03300010),
+                    (0xA40, fp(1)), (0xA41, 0), (0xA42, 0),
+                    (0xA43, 0), (0xA44, fp(1)), (0xA45, 0),
+                    (0xA3B, fp(1)), (0xA3C, 0),
+                    (0xA39, 0), (0xA3A, 4 | (4 << 16)), (0xAD1, 0)))
+                commands += path_rectangle(1, 1, 3, 3) + bytes(8)
+                self.submit(commands)
+                self.assertEqual(q.read32(GPU + 0x10), 1)
+                self.assertEqual(q.read(DESTINATION, 16), bytes((
+                    200, 200, 200, 200, 200, 228, 228, 200,
+                    200, 228, 228, 200, 200, 200, 200, 200)))
+                self.assertEqual(q.read(DESTINATION - 8, 8), b'\xd3' * 8)
+                self.assertEqual(q.read(DESTINATION + 16, 8), b'\xd3' * 8)
+
+    def test_q65_a8_point_mask_composite(self):
         q = self.machine
-        q.write(DESTINATION - 8, b'\xd3' * 8 + bytes((200,)) * 16 + b'\xd3' * 8)
-        # A half-opacity solid path covers only the centre 2x2. A8 must use
-        # one byte per pixel and retain all pixels outside the tessellation.
-        commands = b''.join(state(r, v) for r, v in (
-            (0xA10, 0x106), (0xA11, DESTINATION), (0xA12, 4),
-            (0xA13, 4 | (4 << 16)), (0xA00, 0x10000102),
-            (0xA02, 0x80402010), (0xA34, 0x03300010),
-            (0xA40, fp(1)), (0xA41, 0), (0xA42, 0),
-            (0xA43, 0), (0xA44, fp(1)), (0xA45, 0),
-            (0xA3B, fp(1)), (0xA3C, 0),
-            (0xA39, 0), (0xA3A, 4 | (4 << 16)), (0xAD1, 0)))
-        commands += path_rectangle(1, 1, 3, 3) + bytes(8)
-        self.submit(commands)
+        # Poison row padding to distinguish alpha samples from linear filtering
+        # and from sampling with a tightly packed source pitch.
+        q.write(SOURCE, bytes((255, 0, 99, 99, 128, 64, 99, 99)))
+        commands = pattern(3, 2, SOURCE, source_width=2, source_height=2,
+                           register_stride=4, source_format=0x01000102,
+                           offset_x=0.75)
+        registers = commands[:-64] + state(0xA11, DESTINATION) + state(0xA02, 0xff204080)
+        for mode, geometry in (
+                (0x2181, struct.pack('<II4H', 0x40000001, 0, 0, 0, 3, 2)),
+                (0x2102, commands[-64:])):
+            with self.subTest(mode=hex(mode)):
+                q.write(DESTINATION, bytes(18))
+                self.submit(registers + state(0xA00, mode) + geometry + bytes(8))
+                self.assertTrue(q.irq(33))
+                self.assertEqual(q.read32(GPU + 0x10), 1)
+                self.assertEqual(q.read(DESTINATION, 18), bytes((
+                    32, 64, 128, 0, 0, 0, 0, 0, 0,
+                    16, 32, 64, 8, 16, 32, 0, 0, 0)))
+
+    def test_translucent_linear_pad_path(self):
+        q = self.machine
+        q.write(SOURCE, bytes((0, 0, 0, 0, 32, 64, 96, 128)))
+        q.write(DESTINATION, bytes((100, 80, 60, 200)) * 3)
+        commands = pattern(3, 1, SOURCE, source_width=2, register_stride=8,
+                           source_format=0x01011107, offset_x=-0.5)
+        registers = (commands[:-64] + state(0xA10, 0x103) +
+                     state(0xA11, DESTINATION))
+        self.submit(registers + commands[-64:] + bytes(8))
+        self.assertTrue(q.irq(33))
         self.assertEqual(q.read32(GPU + 0x10), 1)
-        self.assertEqual(q.read(DESTINATION, 16), bytes((
-            200, 200, 200, 200, 200, 228, 228, 200,
-            200, 228, 228, 200, 200, 200, 200, 200)))
-        self.assertEqual(q.read(DESTINATION - 8, 8), b'\xd3' * 8)
-        self.assertEqual(q.read(DESTINATION + 16, 8), b'\xd3' * 8)
+        # Sample u=-0.5, 0.5, 1.5. PAD clamps the endpoints, and the
+        # midpoint blends interpolated premultiplied color and alpha.
+        self.assertEqual(q.read(DESTINATION, 12), bytes((
+            100, 80, 60, 200, 91, 92, 93, 214, 82, 104, 126, 228)))
 
     def gaussian(self, weights):
         commands = pattern(3, 3, SOURCE, source_format=0x21030100)[:-64]
