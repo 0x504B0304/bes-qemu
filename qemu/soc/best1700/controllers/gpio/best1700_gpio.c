@@ -30,12 +30,13 @@ static uint32_t best1700_gpio_raw(const Best1700GpioBank *b)
     return (b->edge_pending | level) & b->enable;
 }
 
-static uint32_t best1700_gpio_pending(const Best1700GpioBank *b)
+uint32_t best1700_gpio_pending_sources(Best1700GpioState *s, unsigned bank)
 {
+    const Best1700GpioBank *b = &s->bank[bank];
     uint32_t primary = best1700_gpio_raw(b) & ~b->mask;
     uint32_t falling = b->fall_pending & b->fall_enable & ~b->fall_mask;
 
-    return (primary | falling) & b->common_enable;
+    return primary | falling;
 }
 
 static void best1700_gpio_update_irq(Best1700GpioState *s)
@@ -43,9 +44,17 @@ static void best1700_gpio_update_irq(Best1700GpioState *s)
     bool pending = false;
 
     for (unsigned bank = 0; bank < BEST1700_GPIO_BANKS; bank++) {
-        pending |= best1700_gpio_pending(&s->bank[bank]) != 0;
+        pending |= (best1700_gpio_pending_sources(s, bank) &
+                    s->bank[bank].common_enable) != 0;
     }
     qemu_set_irq(s->irq, pending);
+}
+
+void best1700_gpio_set_common_enable(Best1700GpioState *s, unsigned bank,
+                                     uint32_t mask)
+{
+    s->bank[bank].common_enable = mask;
+    best1700_gpio_update_irq(s);
 }
 
 void best1700_gpio_set_input(Best1700GpioState *s, unsigned pin, bool high)
@@ -97,7 +106,8 @@ static uint64_t best1700_gpio_read(void *opaque, hwaddr offset, unsigned size)
         return b->common_enable;
     }
     if (region->kind == 2) {
-        return best1700_gpio_pending(b);
+        return best1700_gpio_pending_sources(region->controller, region->bank) &
+               b->common_enable;
     }
     if (region->kind == 3) {
         return b->pull_up;

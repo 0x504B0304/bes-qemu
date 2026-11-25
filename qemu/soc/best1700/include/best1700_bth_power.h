@@ -31,6 +31,8 @@ typedef void (*Best1700BthPowerControlFn)(void *opaque, bool off,
 /* False on automatic sleep acceptance; true only after its wake completes. */
 typedef void (*Best1700BthPowerLpuFn)(void *opaque, bool awake);
 
+typedef void (*Best1700BthGpioMaskFn)(void *opaque, unsigned bank, uint32_t mask);
+
 struct Best1700BthPower {
     /* One sparse PSC bank shared by every participating bus master. */
     MemoryRegion iomem;
@@ -55,6 +57,8 @@ struct Best1700BthPower {
     Best1700BthPowerControlFn set_control;
     void *lpu_opaque;
     Best1700BthPowerLpuFn set_lpu;
+    void *gpio_opaque;
+    Best1700BthGpioMaskFn set_gpio_mask;
 };
 
 void best1700_bth_power_init(Best1700BthPower *s, Object *owner);
@@ -66,6 +70,8 @@ void best1700_bth_power_connect(Best1700BthPower *s, void *opaque,
 /* Connecting does not report a completed low-power cycle. */
 void best1700_bth_power_connect_lpu(Best1700BthPower *s, void *opaque,
                                   Best1700BthPowerLpuFn callback);
+void best1700_bth_power_connect_gpio(Best1700BthPower *s, void *opaque,
+                                     Best1700BthGpioMaskFn set_mask);
 /* True means a hardware sleep request was accepted; transition is deferred. */
 bool best1700_bth_power_request_sleep(Best1700BthPower *s);
 /* Set raw wake-source levels. The controller applies its retained masks. */
