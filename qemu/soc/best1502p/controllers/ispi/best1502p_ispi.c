@@ -26,6 +26,10 @@
 
 #define PMU_CHARGER_ENABLE 0x05
 #define PMU_UNIFIED_ENABLE 0x40
+#define PMU_POWER_KEY_ENABLE 0x41
+#define PMU_POWER_KEY_RELEASE (1u << 15)
+#define PMU_POWER_KEY_PRESS (1u << 14)
+#define PMU_POWER_KEY_IRQS (PMU_POWER_KEY_RELEASE | PMU_POWER_KEY_PRESS)
 #define PMU_CHARGER_STATUS 0x5e
 #define PMU_AC_ON (1u << 2)
 #define PMU_CHARGER_IN (1u << 3)
@@ -40,9 +44,12 @@ static void pmu_update_irq(Best1502pIspi *ispi)
                    ((r[PMU_CHARGER_STATUS] & PMU_CHARGER_OUT) &&
                     (r[PMU_CHARGER_ENABLE] & (1u << 12)));
 
+    bool key_irq = (r[PMU_POWER_KEY_ENABLE] & (1u << 14)) &&
+                   (r[PMU_CHARGER_STATUS] & PMU_POWER_KEY_IRQS);
+
     if (ispi->pmu_irq) {
-        qemu_set_irq(ispi->pmu_irq,
-                     pending && (r[PMU_UNIFIED_ENABLE] & (1u << 12)));
+        qemu_set_irq(ispi->pmu_irq, key_irq ||
+                     (pending && (r[PMU_UNIFIED_ENABLE] & (1u << 12))));
     }
 }
 
@@ -67,6 +74,19 @@ void best1502p_ispi_charger_input(Best1502pIspi *ispi, bool connected)
 void best1502p_ispi_charger_reset(Best1502pIspi *ispi)
 {
     ispi->device_regs[ISPI_PMU_CS][0][PMU_CHARGER_STATUS] &= ~PMU_CHARGER_IRQS;
+    pmu_update_irq(ispi);
+}
+
+void best1502p_ispi_power_key(Best1502pIspi *ispi, bool down)
+{
+    ispi->device_regs[ISPI_PMU_CS][0][PMU_CHARGER_STATUS] |=
+        down ? PMU_POWER_KEY_PRESS : PMU_POWER_KEY_RELEASE;
+    pmu_update_irq(ispi);
+}
+
+void best1502p_ispi_power_key_reset(Best1502pIspi *ispi)
+{
+    ispi->device_regs[ISPI_PMU_CS][0][PMU_CHARGER_STATUS] &= ~PMU_POWER_KEY_IRQS;
     pmu_update_irq(ispi);
 }
 
@@ -485,7 +505,8 @@ bool best1502p_ispi_write(Best1502pIspi *ispi, hwaddr offset,
                        reg == PMU_CHARGER_STATUS) {
                 /* AC_ON is external input. The unified ISR acknowledges
                  * insertion/removal by writing the observed status back. */
-                ispi->device_regs[ISPI_PMU_CS][0][reg] &= ~(data & PMU_CHARGER_IRQS);
+                ispi->device_regs[ISPI_PMU_CS][0][reg] &=
+                    ~(data & (PMU_CHARGER_IRQS | PMU_POWER_KEY_IRQS));
                 pmu_update_irq(ispi);
             } else if (ispi->chip_select == ISPI_PMU_CS && page == RTC_PAGE &&
                        reg >= RTC_READ_TIME && reg <= RTC_READ_YEAR) {
@@ -503,7 +524,8 @@ bool best1502p_ispi_write(Best1502pIspi *ispi, hwaddr offset,
                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 125000 : 0;
             }
             if (ispi->chip_select == ISPI_PMU_CS && page == 0 &&
-                (reg == PMU_CHARGER_ENABLE || reg == PMU_UNIFIED_ENABLE)) {
+                (reg == PMU_CHARGER_ENABLE || reg == PMU_UNIFIED_ENABLE ||
+                 reg == PMU_POWER_KEY_ENABLE)) {
                 pmu_update_irq(ispi);
             }
         }

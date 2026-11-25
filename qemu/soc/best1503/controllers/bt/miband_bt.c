@@ -1384,6 +1384,10 @@ static void miband_bt_command(MiBandBt *bt, unsigned channel,
         }
         switch (opcode) {
         case 0xfc32:
+            /* Q65 matches this completion on the four-byte event payload. */
+            if (bt->fc32_status_only) {
+                params_len = 0;
+            }
             memcpy(bt->bd_addr, data + 4, sizeof(bt->bd_addr));
             bt->bd_addr_type = 0;
             qemu_log_mask(LOG_UNIMP,

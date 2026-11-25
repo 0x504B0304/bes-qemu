@@ -6,8 +6,10 @@ import subprocess
 p = argparse.ArgumentParser()
 p.add_argument('qemu')
 p.add_argument('ap_image')
+p.add_argument('--inclusive', action='store_true')
 a = p.parse_args()
-q = subprocess.Popen([a.qemu, '-M', 'miband-best1502p', '-kernel', a.ap_image,
+machine = 'miband-best1502p' + (',aon-alarm-inclusive=1' if a.inclusive else '')
+q = subprocess.Popen([a.qemu, '-M', machine, '-kernel', a.ap_image,
     '-display', 'none', '-monitor', 'none', '-accel', 'qtest', '-qtest', 'stdio',
     '-serial', 'none', '-serial', 'none'], stdin=subprocess.PIPE,
     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -44,6 +46,25 @@ try:
     before = cmd('readl 0x40003004')
     cmd('clock_step 1000000000')
     assert (before-cmd('readl 0x40003004')) & 0xffffffff == 6000000
+    if a.inclusive:
+        # A load of one must spend the second crystal tick at zero without
+        # asserting the alarm before the free-running counter advances twice.
+        cmd('writel 0x40084020 1')
+        before = cmd('readl 0x40084004')
+        cmd('writel 0x40084028 0xa3')
+        cmd('clock_step 1000')
+        assert cmd('readl 0x40084024') == 1
+        cmd('clock_step 60036')
+        assert not cmd('readl 0x40084034')
+        cmd('clock_step 61035')
+        assert (before - cmd('readl 0x40084004')) & 0xffffffff == 2
+        assert cmd('readl 0x40084034') == 1
+        assert irqs.get(46, False)
+        cmd('writel 0x40084028 0x03')
+        cmd('writel 0x4008402c 1')
+        assert not irqs.get(46, False)
+        print('PASS inclusive AON alarm, shared 16384 Hz clock and IRQ46')
+        raise SystemExit(0)
     cmd('writel 0x40084020 160')
     cmd('writel 0x40084028 0xa3')
     cmd('clock_step 5000000')

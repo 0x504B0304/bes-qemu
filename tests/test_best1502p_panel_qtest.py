@@ -7,9 +7,11 @@ import subprocess
 p = argparse.ArgumentParser()
 p.add_argument('qemu')
 p.add_argument('ap_image')
+p.add_argument('--q65', action='store_true')
 a = p.parse_args()
 q = subprocess.Popen([a.qemu, '-M',
-    'miband-best1502p,display-width=432,display-height=514,panel-id=0x450120',
+    'miband-best1502p,display-width=432,display-height=514,panel-id=0x450120' +
+    (',nor-jedec-id=0xc86017' if a.q65 else ''),
     '-kernel', a.ap_image, '-display', 'none', '-monitor', 'none',
     '-serial', 'none', '-serial', 'none', '-accel', 'qtest', '-qtest', 'stdio'],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -65,12 +67,22 @@ def write(command, parameter=None):
 
 
 try:
+    # Reading a GPIO pad back after configuring it as an output is used
+    # by Q65's shared touch power/reset pin handling.
+    cmd('writel 0x4008a004 0x400')
+    cmd('writel 0x4008a000 0x400')
+    assert cmd('readl 0x4008a050') & 0x400
+    cmd('writel 0x4008a00c 0x400')
+    assert not cmd('readl 0x4008a050') & 0x400
     assert read(4, 3) == [0x45, 1, 0x20]
     assert read(0xda, 1) == [0x45]
     write(0x01)
     assert read(0x0a, 1) == [8]
     write(0x11); write(0x29)
-    assert read(0x0a, 1) == [0x1c]
+    assert read(0x0a, 1) == [0x9c if a.q65 else 0x1c]
+    write(0x12)
+    assert read(0x0a, 1) == [0xb4 if a.q65 else 0x34]
+    write(0x13)
     write(0x35, 0)
     assert read(0x0e, 1) == [0x80]
     write(0x51, 0xff)
@@ -90,7 +102,7 @@ try:
         raise AssertionError('AP reset did not complete')
     assert r(0x10) == 0
     assert read(4, 3) == [0x45, 1, 0x20]
-    print('PASS reference panel DSI: identity FIFO, DCS state, failure and AP reset')
+    print('PASS BEST1502P panel DSI: identity FIFO, DCS state, failure and AP reset')
 finally:
     q.terminate(); q.wait(timeout=5)
     q.stdin.close(); q.stdout.close()

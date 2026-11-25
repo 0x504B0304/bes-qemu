@@ -13,7 +13,9 @@ typedef struct Best1502pSpi {
     hwaddr base;
     unsigned trace_events;
     Best1502pNor *nor;
-    uint8_t tx_fifo[256];
+    uint8_t tx_fifo[512];
+    uint32_t program_address;
+    unsigned program_length;
     unsigned tx_count;
     uint8_t rx_fifo[256];
     unsigned rx_count;
@@ -21,6 +23,7 @@ typedef struct Best1502pSpi {
 } Best1502pSpi;
 
 void best1502p_spi_init(Best1502pSpi *spi, hwaddr base);
+void best1502p_spi_reset(void *opaque);
 void best1502p_spi_set_nor(Best1502pSpi *spi, Best1502pNor *nor);
 bool best1502p_spi_read(Best1502pSpi *spi, hwaddr offset,
                         unsigned size, uint64_t *result);

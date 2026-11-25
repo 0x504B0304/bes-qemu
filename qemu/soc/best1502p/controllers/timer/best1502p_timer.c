@@ -26,10 +26,14 @@ static void best1502p_timer_expired(void *opaque)
  * supplied by the SoC; this block does not depend on firmware addresses. */
 static void timer_limit(Best1502pTimerChannel *c, bool reload)
 {
-    uint32_t limit = c->load;
+    uint64_t limit = c->load;
 
     if (!(c->control & (ONESHOT | PERIODIC))) {
         limit = c->control & WIDTH32 ? UINT32_MAX : UINT16_MAX;
+    } else if (c->inclusive_oneshot && (c->control & ONESHOT)) {
+        /* The AON alarm expires after spending a tick at zero. ptimer
+         * expires on reaching zero, so represent the terminal tick here. */
+        limit++;
     }
     ptimer_set_limit(c->counter, limit, reload);
 }
@@ -47,8 +51,10 @@ static uint64_t best1502p_timer_read(void *opaque, hwaddr offset, unsigned size)
     case 0x00:
     case 0x18:
         return c->load;
-    case 0x04:
-        return ptimer_get_count(c->counter);
+    case 0x04: {
+        uint64_t count = ptimer_get_count(c->counter);
+        return count - (count && c->inclusive_oneshot && (c->control & ONESHOT));
+    }
     case 0x08:
         return c->control;
     case 0x10:
@@ -135,7 +141,8 @@ static void best1502p_timer_reset(void *opaque)
 
 void best1502p_timer_init(Best1502pTimer *timer, MemoryRegion *region,
                          const char *name, hwaddr base,
-                         uint32_t frequency0, uint32_t frequency1)
+                         uint32_t frequency0, uint32_t frequency1,
+                         bool inclusive_alarm)
 {
     memset(timer, 0, sizeof(*timer));
     timer->base = base;
@@ -143,7 +150,10 @@ void best1502p_timer_init(Best1502pTimer *timer, MemoryRegion *region,
         Best1502pTimerChannel *c = &timer->channel[i];
 
         c->frequency = i ? frequency1 : frequency0;
-        c->counter = ptimer_init(best1502p_timer_expired, c, PTIMER_POLICY_LEGACY);
+        c->inclusive_oneshot = i == 1 && inclusive_alarm;
+        c->counter = ptimer_init(best1502p_timer_expired, c,
+                                c->inclusive_oneshot ? PTIMER_POLICY_NO_COUNTER_ROUND_DOWN
+                                                     : PTIMER_POLICY_LEGACY);
         ptimer_transaction_begin(c->counter);
         ptimer_set_freq(c->counter, c->frequency);
         ptimer_transaction_commit(c->counter);

@@ -10,11 +10,11 @@ def request(packet):
     return request_many([packet])[0]
 
 
-def request_many(packets):
+def request_many(packets, machine='bes1503'):
     qemu = os.environ['MIBAND_QEMU']
     ap = os.environ['MIBAND_AP']
     with tempfile.TemporaryFile() as stderr:
-        proc = subprocess.Popen([qemu, '-M', 'bes1503,bt-backend=synthetic',
+        proc = subprocess.Popen([qemu, '-M', machine + ',bt-backend=synthetic',
             '-kernel', ap, '-display', 'none', '-monitor', 'none', '-serial', 'none',
             '-serial', 'none', '-accel', 'qtest', '-qtest', 'stdio'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)

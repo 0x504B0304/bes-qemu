@@ -133,7 +133,9 @@ bool miband_spi_write(MiBandSpi spi[2], hwaddr address, unsigned size,
             /* An absent device leaves MISO idle high. */
             uint32_t rx = mask;
 
-            if (s->bus && s->cs_active && ssi_get_cs(s->bus, s->cs_index)) {
+            if (s->software_cs_transfer && s->cs_active) {
+                rx = s->software_cs_transfer(s->software_cs_opaque, tx) & mask;
+            } else if (s->bus && s->cs_active && ssi_get_cs(s->bus, s->cs_index)) {
                 rx = ssi_transfer(s->bus, tx) & mask;
             }
             miband_spi_trace(s, "miband SPI%u tx=%02x rx=%02x\n", tx, rx);

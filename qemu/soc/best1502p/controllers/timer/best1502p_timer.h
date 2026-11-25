@@ -11,6 +11,7 @@ typedef struct Best1502pTimerChannel {
     uint32_t frequency;
     uint32_t load;
     uint32_t control;
+    bool inclusive_oneshot;
     bool pending;
 } Best1502pTimerChannel;
 
@@ -23,6 +24,7 @@ typedef struct Best1502pTimer {
 
 void best1502p_timer_init(Best1502pTimer *timer, MemoryRegion *region,
                           const char *name, hwaddr base,
-                          uint32_t frequency0, uint32_t frequency1);
+                          uint32_t frequency0, uint32_t frequency1,
+                         bool inclusive_alarm);
 
 #endif

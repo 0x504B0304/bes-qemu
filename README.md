@@ -20,3 +20,13 @@ python3 tools/check_project.py --qemu /tmp/bes-public-qemu/build/qemu-system-arm
 `qemu/` 保留设备和热路径；`tests/` 保留通用与合成回归；`debugger/` 保留公开调试支持。商品目录、固件识别及产品回归位于独立 Studio 型号包。来源存疑的历史/现行支持源文件另保留为公开审查材料，不将其视为闭源资产。
 
 参阅 [配置 ABI](docs/CONFIGURATION_ABI.md)、[许可边界](docs/LICENSING_BOUNDARIES.md) 和 [验证范围](docs/VALIDATION.md)。本次没有执行发布或重写 Git 历史。原文件声明优先，未确认贡献者权利仍是商业发布前置条件。
+
+## NAND 退出回写
+
+以 `MIBAND_NAND_WRITEBACK=1` 环境变量启动 Studio 或 QEMU，可为有持久化存档的
+`miband-best1502p` 实例启用 NAND 退出回写。默认逐次同步。
+
+运行中 NAND 编程和擦除保存在内存。通过 Studio「停止」、HMP/QMP `quit` 或固件有序关机退出后，
+合并后的 NAND 改动随日志原子替换保存。运行中的复位继续使用同一份内存缓存。
+强杀、崩溃或宿主断电会丢失尚未提交的 NAND 改动。回写时需要能容纳一份完整日志的临时空间，
+日志越大，退出保存可能越久。NOR 和时钟使用各自原有的持久化方式。

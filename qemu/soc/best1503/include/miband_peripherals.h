@@ -68,6 +68,8 @@ typedef struct MiBandSpi {
     bool cs_active;
     unsigned cs_index;
     struct SSIBus *bus;
+    uint32_t (*software_cs_transfer)(void *opaque, uint32_t value);
+    void *software_cs_opaque;
     unsigned trace_events;
 } MiBandSpi;
 

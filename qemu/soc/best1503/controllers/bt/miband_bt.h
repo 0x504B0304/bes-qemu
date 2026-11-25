@@ -58,6 +58,7 @@ typedef struct MiBandBt {
     bool serial_active;
     bool serial_dual_mode;
     bool synthetic_peer_passive;
+    bool fc32_status_only;
     uint8_t synthetic_last_write[MIBAND_BT_PACKET_MAX];
     unsigned synthetic_last_write_len;
     uint8_t synthetic_last_ap_packet[MIBAND_BT_PACKET_MAX];

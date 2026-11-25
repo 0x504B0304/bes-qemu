@@ -44,6 +44,8 @@ void best1502p_ispi_init(Best1502pIspi *ispi);
 void best1502p_ispi_connect_pmu_irq(Best1502pIspi *ispi, qemu_irq irq);
 void best1502p_ispi_charger_input(Best1502pIspi *ispi, bool connected);
 void best1502p_ispi_charger_reset(Best1502pIspi *ispi);
+void best1502p_ispi_power_key(Best1502pIspi *ispi, bool down);
+void best1502p_ispi_power_key_reset(Best1502pIspi *ispi);
 /* Host analog input; affects future conversions, not already latched samples. */
 void best1502p_ispi_set_adc_input(Best1502pIspi *ispi, unsigned channel,
                                  uint32_t value);

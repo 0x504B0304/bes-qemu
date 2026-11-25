@@ -51,12 +51,23 @@ def check_state():
     print('SYNTHETIC_HCI_STATE_OK name=248 BES-identity=1 reset=1 invalid-no-mutation=1')
 
 
+def check_q65_identity_completion():
+    address = bytes.fromhex('11 22 33 44 55 66')
+    commands = [hci(0x0c03), hci(0xfc77, bytes.fromhex('01 01 d0 07 32 00 00 00')),
+                hci(0xfc32, address), hci(0x1009)]
+    responses = request_many(commands, machine='miband-best1502p,bt-fc32-status-only=1')
+    assert responses == [complete(0x0c03), complete(0xfc77),
+                         complete(0xfc32), complete(0x1009, address)], responses
+    print('Q65_HCI_STATUS_COMPLETION_OK')
+
+
 def main():
     response = request(bytes.fromhex('01 18 20 00'))
     assert len(response) == 15, response.hex()
     assert response[:7] == bytes.fromhex('04 0e 0c 01 18 20 00'), response.hex()
     print('SYNTHETIC_LE_RAND_OK completion=15 random_bytes=8')
     check_state()
+    check_q65_identity_completion()
 
 
 if __name__ == '__main__':
