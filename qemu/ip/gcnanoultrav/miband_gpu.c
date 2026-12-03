@@ -749,6 +749,23 @@ static uint32_t gpu_source_color_tap(MiBandGpu *gpu, const uint8_t *src,
     return gpu_source_sample(gpu, src, stride, x, y, kind);
 }
 
+static inline uint32_t gpu_bilinear_colors(const uint32_t color[4],
+                                           float fx, float fy)
+{
+    uint32_t result = 0;
+    unsigned channel;
+
+    for (channel = 0; channel < 4; channel++) {
+        unsigned shift = channel * 8;
+        float top = ((color[0] >> shift) & 0xff) * (1 - fx) +
+                    ((color[1] >> shift) & 0xff) * fx;
+        float bottom = ((color[2] >> shift) & 0xff) * (1 - fx) +
+                       ((color[3] >> shift) & 0xff) * fx;
+        result |= (uint32_t)(top * (1 - fy) + bottom * fy + 0.5f) << shift;
+    }
+    return result;
+}
+
 static uint32_t gpu_sample_source(MiBandGpu *gpu, const uint8_t *src,
                                   uint32_t stride, uint32_t width,
                                   uint32_t height, float u, float v,
@@ -765,7 +782,7 @@ static uint32_t gpu_sample_source(MiBandGpu *gpu, const uint8_t *src,
                  kind == GPU_SOURCE_BGRA5658_POINT;
     int x0, y0, x1, y1, channel;
     float fx, fy;
-    uint32_t color[4], result = 0;
+    uint32_t color[4];
 
     if (!isfinite(u) || !isfinite(v)) {
         return gpu_register_color(gpu->states[0xa27]);
@@ -787,6 +804,7 @@ static uint32_t gpu_sample_source(MiBandGpu *gpu, const uint8_t *src,
     }
     if (kind == GPU_SOURCE_BGR888_GAUSSIAN) {
         unsigned sums[4] = {0};
+        uint32_t result = 0;
 
         /* AD3 is the centre, AD5 the four axial neighbours and AD7 the
          * four corners. Coefficients are unsigned Q0.8; retain the guest's
@@ -846,15 +864,62 @@ static uint32_t gpu_sample_source(MiBandGpu *gpu, const uint8_t *src,
                                     x0, y1, kind);
     color[3] = gpu_source_color_tap(gpu, src, stride, width, height,
                                     x1, y1, kind);
-    for (channel = 0; channel < 4; channel++) {
-        unsigned shift = channel * 8;
-        float top = ((color[0] >> shift) & 0xff) * (1 - fx) +
-                    ((color[1] >> shift) & 0xff) * fx;
-        float bottom = ((color[2] >> shift) & 0xff) * (1 - fx) +
-                       ((color[3] >> shift) & 0xff) * fx;
-        result |= (uint32_t)(top * (1 - fy) + bottom * fy + 0.5f) << shift;
+    return gpu_bilinear_colors(color, fx, fy);
+}
+
+/* Sampling the interior of the formats used by the watch menu avoids
+ * dispatching the same source layout and checking bounds for every tap.
+ * Keep the original sampler for borders, non-finite coordinates and the
+ * reference renderer. */
+static inline uint32_t gpu_sample_source_fast(MiBandGpu *gpu,
+                                             const uint8_t *src,
+                                             uint32_t stride, uint32_t width,
+                                             uint32_t height, float u, float v,
+                                             GpuSourceKind kind)
+{
+    const uint8_t *row0, *row1;
+    uint32_t color[4];
+    int x, y;
+
+    if (kind == GPU_SOURCE_INDEX8_POINT || kind == GPU_SOURCE_BGRA8888_POINT) {
+        if (u >= 0 && v >= 0 && u < width && v < height) {
+            row0 = src + (size_t)(int)v * stride;
+            x = (int)u;
+            return kind == GPU_SOURCE_INDEX8_POINT ?
+                gpu->states[0xb00 + row0[x]] : ldl_le_p(row0 + (size_t)x * 4);
+        }
+    } else if ((kind == GPU_SOURCE_INDEX8_BILINEAR ||
+                kind == GPU_SOURCE_BGRA8888_BILINEAR ||
+                kind == GPU_SOURCE_BGR888_BILINEAR) &&
+               width > 1 && height > 1 &&
+               u >= 0 && v >= 0 && u < width - 1 && v < height - 1) {
+        x = (int)u;
+        y = (int)v;
+        row0 = src + (size_t)y * stride;
+        row1 = row0 + stride;
+        if (kind == GPU_SOURCE_INDEX8_BILINEAR) {
+            const uint32_t *clut = gpu->states + 0xb00;
+
+            color[0] = clut[row0[x]];
+            color[1] = clut[row0[x + 1]];
+            color[2] = clut[row1[x]];
+            color[3] = clut[row1[x + 1]];
+        } else if (kind == GPU_SOURCE_BGRA8888_BILINEAR) {
+            row0 += (size_t)x * 4;
+            row1 += (size_t)x * 4;
+            color[0] = ldl_le_p(row0);
+            color[1] = ldl_le_p(row0 + 4);
+            color[2] = ldl_le_p(row1);
+            color[3] = ldl_le_p(row1 + 4);
+        } else {
+            color[0] = gpu_source_sample(gpu, row0, stride, x, 0, kind);
+            color[1] = gpu_source_sample(gpu, row0, stride, x + 1, 0, kind);
+            color[2] = gpu_source_sample(gpu, row1, stride, x, 0, kind);
+            color[3] = gpu_source_sample(gpu, row1, stride, x + 1, 0, kind);
+        }
+        return gpu_bilinear_colors(color, u - x, v - y);
     }
-    return result;
+    return gpu_sample_source(gpu, src, stride, width, height, u, v, kind);
 }
 
 /* The captured firmware requests SRC_OVER and solid DST_IN. Texture image
@@ -1408,9 +1473,9 @@ static void gpu_path_pattern_span_fast(MiBandGpu *gpu, const GpuPaint *paint,
                 (gpu->texture_texel_coordinates ? 1 : source_width);
             v = (c1 + x1 * x + y1 * (float)y) *
                 (gpu->texture_texel_coordinates ? 1 : source_height);
-            color = gpu_sample_source(gpu, source, source_stride,
-                                      source_width, source_height,
-                                      u, v, source_kind);
+            color = gpu_sample_source_fast(gpu, source, source_stride,
+                                           source_width, source_height,
+                                           u, v, source_kind);
             gpu_paint_blend(paint, fmt, row + (size_t)x * pixel_bytes,
                             gpu_paint_source(paint, color), coverage[x]);
         }
@@ -2007,7 +2072,7 @@ static bool gpu_blit_index8(MiBandGpu *gpu, const uint8_t *rectangle)
                               (gpu->texture_texel_coordinates ? 1 : sw);
                     float v = (c1 + x1 * x + y1 * y) *
                               (gpu->texture_texel_coordinates ? 1 : sh);
-                    uint32_t src_color = gpu_sample_source(
+                    uint32_t src_color = gpu_sample_source_fast(
                         gpu, source, source_stride, sw, sh, u, v, source_kind);
 
                     gpu_paint_blend(&paint, fmt, row + (size_t)x * pixel_bytes,
