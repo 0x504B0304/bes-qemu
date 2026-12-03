@@ -77,7 +77,9 @@ def run(qemu: Path, ap: Path) -> None:
             if process.stdout is not None:
                 process.stdout.close()
             if process.stderr is not None:
+                stderr = process.stderr.read()
                 process.stderr.close()
+        assert stderr.count("guest reset source=aon-cmu mask=00000080") == 2, stderr
 
 
 def main() -> None:

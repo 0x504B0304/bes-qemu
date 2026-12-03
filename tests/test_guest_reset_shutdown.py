@@ -40,7 +40,9 @@ def main():
                     if enabled:
                         assert process.wait(timeout=5) == 0
                         log.seek(0)
-                        assert b'guest reset requested' in log.read()
+                        stderr = log.read()
+                        assert b'guest reset source=nvic-sysresetreq pc=' in stderr, stderr
+                        assert b'guest reset requested' in stderr, stderr
                     else:
                         qmp.call('query-status')
                         assert process.poll() is None, 'default reset unexpectedly exited'

@@ -19,6 +19,7 @@
 #include "hw/qdev-clock.h"
 #include "hw/qdev-properties.h"
 #include "hw/loader.h"
+#include "hw/irq.h"
 #include "exec/address-spaces.h"
 #include "hw/core/cpu.h"
 #include "cpu.h"
@@ -311,6 +312,21 @@ static void miband_workers_reset(void *opaque)
     }
 }
 
+static void miband_sysresetreq(void *opaque, int n, int level)
+{
+    MiBandMachineState *s = opaque;
+    CPUARMState *env = &s->armv7m.cpu->env;
+
+    if (!level) {
+        return;
+    }
+    error_report("miband: guest reset source=nvic-sysresetreq pc=%08" PRIx32
+                 " lr=%08" PRIx32 " exception=%d",
+                 env->regs[15], env->regs[14], env->v7m.exception);
+    /* Preserve the NVIC's default asynchronous system reset. */
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
 static void miband_aoncmu_reset_request(void *opaque, uint32_t mask)
 {
     MiBandMachineState *s = opaque;
@@ -334,6 +350,8 @@ static void miband_aoncmu_reset_request(void *opaque, uint32_t mask)
         snprintf(code_hex + i * 2, 3, "%02x", code[i]);
         snprintf(caller_hex + i * 2, 3, "%02x", caller[i]);
     }
+    error_report("miband: guest reset source=aon-cmu mask=%08" PRIx32
+                 " pc=%08" PRIx32 " lr=%08" PRIx32, mask, pc, lr);
     qemu_log_mask(LOG_GUEST_ERROR,
                   "miband AON CMU global reset request mask=%08" PRIx32
                   " pc=%08" PRIx32 " lr=%08" PRIx32 "\n", mask, pc, lr);
@@ -940,6 +958,8 @@ static void miband_init(MachineState *machine)
     object_property_set_link(OBJECT(&s->armv7m), "memory",
                              OBJECT(sysmem), &error_fatal);
     sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+    qdev_connect_gpio_out_named(armv7m, "SYSRESETREQ", 0,
+                                qemu_allocate_irq(miband_sysresetreq, s, 0));
     /* BES1503 AP I2C0..6 routing (qemu-miwear best1503.c / SDK table).
      * Do not assign an unverified I2C7 interrupt. */
     static const unsigned i2c_irqs[] = { 14, 29, 64, 65, 53, 54, 55 };
