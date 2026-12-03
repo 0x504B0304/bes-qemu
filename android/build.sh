@@ -30,6 +30,7 @@ fi
 python3 "$overlay/android/dependencies.py" --arch "$termux" \
  --cache "${BES_ANDROID_CACHE:-$BES_ANDROID_WORK/packages/cache}" --sysroot "$BES_ANDROID_WORK/sysroot"
 python3 "$overlay/tools/integrate_qemu.py" "$MIBAND_QEMU_SRC"
+python3 "$overlay/android/install_coroutine.py" "$MIBAND_QEMU_SRC"
 export PKG_CONFIG_LIBDIR=$prefix/lib/pkgconfig
 export PKG_CONFIG_SYSROOT_DIR=$BES_ANDROID_WORK/sysroot
 export PKG_CONFIG=$(command -v pkg-config)
