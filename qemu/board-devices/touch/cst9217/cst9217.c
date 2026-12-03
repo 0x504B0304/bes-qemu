@@ -14,6 +14,8 @@
 #define TYPE_CST9217 "cst9217"
 OBJECT_DECLARE_SIMPLE_TYPE(Cst9217State, CST9217)
 #define REPORTS 64
+#define IRQ_REARM_NS (1 * SCALE_MS)
+#define IRQ_RETRY_NS (25 * SCALE_MS)
 
 struct Cst9217State {
     I2CSlave parent_obj;
@@ -21,7 +23,7 @@ struct Cst9217State {
     uint32_t irq_pin, reset_pin, width, height;
     uint32_t tap_duration_ms, tap_gap_ms, tap_slop;
     bool host_input, reading_report, reset_asserted, wake_pending;
-    bool reset_contact, wear, wrist;
+    bool irq_asserted, reset_contact, wear, wrist;
     bool tap_down, tap_valid, first_tap, second_tap;
     int64_t tap_started, tap_released;
     uint16_t tap_x, tap_y, first_x, first_y;
@@ -37,18 +39,38 @@ struct Cst9217State {
 static void cst9217_assert_irq(void *opaque)
 {
     Cst9217State *s = opaque;
-    qemu_set_irq(s->irq, !s->count);
+    if (!s->count || s->reading_report) {
+        return;
+    }
+    if (s->irq_asserted) {
+        /* A falling edge can be cleared by the guest while its worker
+         * finishes the previous report. Reissue the edge for the same
+         * unread report, without changing the FIFO or its coordinates. */
+        qemu_set_irq(s->irq, 1);
+    }
+    s->irq_asserted = true;
+    qemu_set_irq(s->irq, 0);
+    if (s->mode != 4) {
+        timer_mod(s->next_irq,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IRQ_RETRY_NS);
+    }
+}
+
+static void cst9217_deassert_irq(Cst9217State *s)
+{
+    timer_del(s->next_irq);
+    s->irq_asserted = false;
+    qemu_set_irq(s->irq, 1);
 }
 
 static void cst9217_clear_reports(Cst9217State *s)
 {
-    timer_del(s->next_irq);
+    cst9217_deassert_irq(s);
     s->head = s->count = 0;
     s->reading_report = false;
     s->wake_pending = false;
     s->tap_down = s->tap_valid = s->first_tap = s->second_tap = false;
     miband_touch_input_reset(&s->input);
-    qemu_set_irq(s->irq, 1);
 }
 
 static bool cst9217_near(Cst9217State *s, uint16_t x, uint16_t y,
@@ -204,10 +226,11 @@ static void cst9217_command(Cst9217State *s)
             s->count--;
         }
         s->wake_pending = false;
-        qemu_set_irq(s->irq, 1);
+        cst9217_deassert_irq(s);
         if (s->count) {
             /* The driver masks GPIO while its worker reads/acknowledges. */
-            timer_mod(s->next_irq, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+            timer_mod(s->next_irq,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IRQ_REARM_NS);
         }
     }
 }
@@ -247,7 +270,10 @@ static uint8_t cst9217_recv(I2CSlave *dev)
     unsigned i = s->rx_count++;
     uint32_t value = 0;
     if (s->selector == 0xd000) {
-        s->reading_report = true;
+        s->reading_report = s->count != 0;
+        if (s->reading_report) {
+            timer_del(s->next_irq);
+        }
         if (i >= 10) {
             return 0;
         }
@@ -287,7 +313,7 @@ static uint8_t cst9217_recv(I2CSlave *dev)
 static void cst9217_reset(DeviceState *dev)
 {
     Cst9217State *s = CST9217(dev);
-    timer_del(s->next_irq);
+    cst9217_deassert_irq(s);
     s->mode = s->tx_count = s->rx_count = s->head = s->count = 0;
     s->selector = s->boot_address = s->boot_bank = 0;
     s->wake_x = s->wake_y = 0;
@@ -299,7 +325,6 @@ static void cst9217_reset(DeviceState *dev)
     s->reading_report = false;
     s->wear = s->wrist = false;
     miband_touch_input_reset(&s->input);
-    qemu_set_irq(s->irq, 1);
 }
 
 static void cst9217_reset_input(void *opaque, int pin, int level)
@@ -360,8 +385,7 @@ static void cst9217_unrealize(DeviceState *dev)
 {
     Cst9217State *s = CST9217(dev);
     miband_touch_input_cleanup(&s->input);
-    timer_del(s->next_irq);
-    qemu_set_irq(s->irq, 1);
+    cst9217_deassert_irq(s);
 }
 
 static void cst9217_init(Object *obj)

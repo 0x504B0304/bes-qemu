@@ -79,6 +79,34 @@ class Cst9217Qtest(unittest.TestCase):
         self.write(bytes.fromhex('d224ffffffff'))
         self.assertEqual(self.read('d224', 4), bytes.fromhex('1792caca'))
 
+    def test_falling_edge_cleared_during_ack_is_reissued_for_unread_report(self):
+        q = self.q
+        q.write32(GPIO + 0x38, PIN)  # Falling-edge IRQ as configured by Watch S5.
+        self.pointer(120, 130, True)
+        self.pointer(120, 130, False)
+        self.assertTrue(q.irq(2))
+        q.write32(GPIO + 0x34, PIN)
+        self.assertEqual(self.read('d000', 10)[0], 6)
+        self.write(bytes.fromhex('000500'))
+        q.step(1000000)
+        self.assertTrue(q.read32(GPIO + 0x44) & PIN)
+
+        # The guest clears the new edge as part of finishing the old worker.
+        q.write32(GPIO + 0x4c, PIN)
+        q.write32(GPIO + 0x1c, PIN)
+        self.assertFalse(q.irq(2))
+        self.assertFalse(q.read32(GPIO + 0x50) & PIN)
+        q.step(25000000)
+        self.assertTrue(q.irq(2))
+        self.assertEqual(self.read('d000', 10)[0], 0)
+        q.write32(GPIO + 0x4c, PIN)
+        q.step(50000000)
+        self.assertFalse(q.irq(2), 'no new IRQ while awaiting acknowledgment')
+        self.write(bytes.fromhex('000500'))
+        q.step(50000000)
+        self.assertFalse(q.irq(2), 'no new IRQ for an empty queue')
+        self.assertTrue(q.read32(GPIO + 0x50) & PIN)
+
     def test_press_move_release_queue_ack_and_reset(self):
         self.assertFalse(self.q.irq(2))
         self.pointer(479, 0, True)
