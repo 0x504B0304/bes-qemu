@@ -31,6 +31,21 @@ def main():
         return reply.split()[-1] if len(reply.split()) > 1 else None
 
     try:
+        # NuttX board init selects external SysTick (CLKSOURCE=0) at 16000 Hz.
+        # Verify SYST_CALIB reflects 160 ticks/10ms (TENMS=159) and LOAD=15
+        # does not wrap at 0.5 ms and wraps just after 1 ms.
+        syst_calib = int(command("readl 0xe000e01c"), 16)
+        assert (syst_calib & 0x00ffffff) == 159, hex(syst_calib)
+        command("writel 0xe000e014 15")
+        command("writel 0xe000e018 0")
+        command("writel 0xe000e010 1")
+        command("clock_step 500000")
+        assert not (int(command("readl 0xe000e010"), 16) & 0x10000)
+        command("clock_step 510000")
+        assert int(command("readl 0xe000e010"), 16) & 0x10000
+        command("writel 0xe000e010 0")
+        print("SYSTICK_REFCLK_RATE_OK 16000 Hz")
+
         # The AP's clock_gettime lower half reads -AON0.VALUE and converts
         # count * 1000000 >> 14. A 16000 Hz model made each minute take
         # 61.44 virtual seconds, although the PMU RTC itself was correct.

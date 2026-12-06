@@ -924,7 +924,8 @@ static void miband_init(MachineState *machine)
     s->sysclk = clock_new(OBJECT(machine), "SYSCLK");
     clock_set_hz(s->sysclk, 100000000);
     s->refclk = clock_new(OBJECT(machine), "REFCLK");
-    clock_set_hz(s->refclk, 1000000);
+    /* NuttX board init selects external SysTick at 16000 Hz. */
+    clock_set_hz(s->refclk, 16000);
 
     object_initialize_child(OBJECT(machine), "uart1", &s->uart1, TYPE_PL011);
     qdev_prop_set_chr(DEVICE(&s->uart1), "chardev", serial_hd(0));
