@@ -75,6 +75,18 @@ class Armv7mFpbTests(unittest.TestCase):
             self.assertEqual(int(q.command(f'readw {address:#x}'), 0), value & 0xffff)
             self.assertEqual(int(q.command(f'readw {address + 2:#x}'), 0), value >> 16)
 
+    def test_mpu_registers_read_by_byte_and_halfword_lanes(self):
+        # NuttX `xd` dumps memory one byte at a time; firmware add-ons check
+        # MPU_CTRL and MAIR0 that way before running native code.
+        q = QtestMachine(os.environ['MIBAND_FPB_QEMU'], machine_name='miband-best1502p')
+        self.addCleanup(q.close)
+        for address, value in ((0xe000ed94, 0x00000005), (0xe000edc0, 0x00447722)):
+            q.write32(address, value)
+            self.assertEqual(q.read32(address), value)
+            for lane in range(4):
+                self.assertEqual(int(q.command(f'readb {address + lane:#x}'), 0), (value >> (8 * lane)) & 0xff)
+            self.assertEqual(int(q.command(f'readw {address + 2:#x}'), 0), value >> 16)
+
     def test_halfword_nvic_clear_only_affects_written_lane(self):
         # IRQs are Secure by default. Execute privileged Secure writes in a
         # synthetic guest instead of assuming qtest's Non-Secure accesses work.
