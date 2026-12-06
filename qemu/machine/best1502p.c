@@ -37,6 +37,7 @@
 #include "best1502p_psram.h"
 #include "best1502p_memsc.h"
 #include "best1502p_aon_reset.h"
+#include "best1700_hifi4_endpoint.h"
 #include "best1502p_lpu.h"
 #include "miband_gpu.h"
 #include "miband_lcdc.h"
@@ -229,6 +230,8 @@ struct Best1502pMachineState {
     MiBandNandDevice *nand;
     char *flash_state;
     char *firmware_profile;
+    char *p65_media_chardev;
+    Best1700Hifi4Endpoint *p65_media;
     char *netdev;
     bool diag_skip_binding, initialized;
     MiBandStore *store;
@@ -902,6 +905,17 @@ static uint64_t best1502p_mmio_read(void *opaque, hwaddr offset,
         return gpio_value;
     }
 
+    if (mmio->machine->p65_media && size == 4 &&
+        mmio->base == BEST1502P_MMIO_BASE) {
+        uint32_t pending = best1700_hifi4_pending(mmio->machine->p65_media);
+        switch (offset) {
+        case 0x98: case 0x9c:
+            return (value & ~0x22u) | ((pending >> 5) & 2u) |
+                   ((pending >> 4) & 0x20u);
+        case 0xb8: case 0xbc:
+            return (value & ~0x22u) | ((pending & (1u << 3)) << 2) | ((pending & 1u) << 1);
+        }
+    }
     if (mmio->machine->p65_spi_crown &&
         miband_spi_read(mmio->machine->crown_spi, mmio->base + offset,
                         size, &gpio_value)) {
@@ -965,6 +979,37 @@ static void best1502p_mmio_write(void *opaque, hwaddr offset,
         return;
     }
 
+    if (mmio->machine->p65_media && size == 4 &&
+        mmio->base == BEST1502P_MMIO_BASE) {
+        Best1700Hifi4Endpoint *peer = mmio->machine->p65_media;
+        switch (offset) {
+        case 0xb8:
+            if (value & 0x20u) {
+                best1700_hifi4_start(peer, 0);
+                best1700_hifi4_set(peer, 1u << 3);
+            }
+            if (value & 2u) {
+                best1700_hifi4_set(peer, 1u << 0);
+            }
+            value &= ~0x22u;
+            break;
+        case 0xbc:
+            best1700_hifi4_clear(peer, ((value & 0x20u) ? 1u << 3 : 0) |
+                                      ((value & 2u) ? 1u << 0 : 0));
+            value &= ~0x22u;
+            break;
+        case 0x98:
+            best1700_hifi4_set(peer, ((value & 0x20u) << 4) |
+                                        ((value & 2u) << 5));
+            value &= ~0x22u;
+            break;
+        case 0x9c:
+            best1700_hifi4_clear(peer, ((value & 0x20u) << 4) |
+                                        ((value & 2u) << 5));
+            value &= ~0x22u;
+            break;
+        }
+    }
     if (mmio->machine->p65_spi_crown &&
         miband_spi_write(mmio->machine->crown_spi, mmio->base + offset,
                          size, value)) {
@@ -1556,6 +1601,34 @@ static void best1502p_set_charger_model(Object *obj, bool value, Error **errp)
     s->charger_model = value;
 }
 
+static void best1502p_media_reset(void *opaque)
+{
+    Best1502pMachineState *s = opaque;
+    best1700_hifi4_reset(s->p65_media);
+}
+
+static char *best1502p_get_media_status(Object *obj, Error **errp)
+{
+    return best1700_hifi4_status_json(BEST1502P_MACHINE(obj)->p65_media);
+}
+
+static char *best1502p_get_media_chardev(Object *obj, Error **errp)
+{
+    return g_strdup(BEST1502P_MACHINE(obj)->p65_media_chardev);
+}
+
+static void best1502p_set_media_chardev(Object *obj, const char *value,
+                                      Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->p65_media || phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "p65-media-chardev is startup-only");
+        return;
+    }
+    g_free(s->p65_media_chardev);
+    s->p65_media_chardev = g_strdup(value);
+}
+
 static void best1502p_init(MachineState *machine)
 {
     bes_runtime_config_lock();
@@ -1876,6 +1949,34 @@ static void best1502p_init(MachineState *machine)
     object_property_set_link(OBJECT(&s->armv7m), "memory",
                              OBJECT(sysmem), &error_fatal);
     sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+    if (s->p65_media_chardev && *s->p65_media_chardev) {
+        static const char ap_sha256[] =
+            "a19b601477569765103eaf468b937bd8026b4d68ffa5c896bde222a79e475858";
+        g_autoptr(GMappedFile) image = NULL;
+        g_autofree char *digest = NULL;
+
+        if (g_strcmp0(s->firmware_profile, "redmi-watch6-p65-a19b6014") ||
+            s->flash_offset != 0xc0000) {
+            error_report("p65-media-chardev requires the P65 3.100.043 profile");
+            exit(EXIT_FAILURE);
+        }
+        image = g_mapped_file_new(machine->kernel_filename, false, NULL);
+        if (image) {
+            digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                (const guchar *)g_mapped_file_get_contents(image),
+                g_mapped_file_get_length(image));
+        }
+        if (g_strcmp0(digest, ap_sha256)) {
+            error_report("p65-media-chardev: AP image hash mismatch");
+            exit(EXIT_FAILURE);
+        }
+        s->p65_media = best1502p_media_new(&address_space_memory,
+                                           s->p65_media_chardev,
+                                           qdev_get_gpio_in(armv7m, 37),
+                                           qdev_get_gpio_in(armv7m, 49),
+                                           &error_fatal);
+        qemu_register_reset(best1502p_media_reset, s);
+    }
     if (s->bt_backend) {
         best1502p_bt_init(s, s->bt_backend);
         s->bt_enabled = true;
@@ -1988,6 +2089,11 @@ static void best1502p_class_init(ObjectClass *oc, void *data)
     mc->valid_cpu_types = cpu_types;
     mc->default_ram_size = BEST1502P_RAM_SIZE;
     mc->max_cpus = 1;
+    object_class_property_add_str(oc, "p65-media-chardev",
+                                  best1502p_get_media_chardev,
+                                  best1502p_set_media_chardev);
+    object_class_property_add_str(oc, "p65-media-status",
+                                  best1502p_get_media_status, NULL);
     object_class_property_add_str(oc, "firmware-profile", best1502p_get_firmware,
                                   best1502p_set_firmware);
     object_class_property_add_bool(oc, "panel-sleeping",

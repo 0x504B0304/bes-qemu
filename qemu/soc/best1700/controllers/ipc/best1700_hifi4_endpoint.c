@@ -27,6 +27,12 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(QObject, peer_object_unref)
 #define DSP_IND (1u << 9)
 #define DSP_DONE (1u << 0)
 #define CFG_SIZE 0x58
+#define P65_CFG_SIZE 0x54
+#define P65_CHANNEL_SIZE 0x30
+#define P65_CHANNEL 1
+#define P65_CHANNEL_OFFSET (P65_CHANNEL_SIZE * P65_CHANNEL)
+#define P65_NOTIFY_RX 0xffffff14u
+#define P65_NOTIFY_TX 0xffffff15u
 #define CHANNEL_SIZE 0x34
 #define RECORD_SIZE 20
 #define RSC_SIZE 0xd0
@@ -94,6 +100,7 @@ struct Best1700Hifi4Endpoint {
     bool started, published, transport_ready, ns_sent, ns_bound;
     bool request_sent, service_ready, tx_busy;
     bool paused;
+    bool p65;
     const char *error;
     uint32_t fs_clients[FS_ENDPOINT_LIMIT];
     PeerReply replies[REPLY_LIMIT];
@@ -121,7 +128,8 @@ static void fail(Best1700Hifi4Endpoint *s, const char *reason)
         s->error = reason;
         s->service_ready = false;
         timer_del(s->timer);
-        qemu_log_mask(LOG_GUEST_ERROR, "best1700 hifi4: %s\n", reason);
+        qemu_log_mask(LOG_GUEST_ERROR, "%s audio: %s\n",
+                      s->p65 ? "best1502p" : "best1700 hifi4", reason);
     }
 }
 
@@ -210,7 +218,13 @@ static void notify_ring(Best1700Hifi4Endpoint *s, unsigned ring)
         fail(s, "guest virtqueue notify ID exceeds IPC token range");
         return;
     }
-    queue_token(s, s->cfg.notify_mask | (id & 0xff));
+    queue_token(s, s->p65 ? (ring ? P65_NOTIFY_TX : P65_NOTIFY_RX) :
+                s->cfg.notify_mask | (id & 0xff));
+}
+
+static uint32_t peer_channel(const Best1700Hifi4Endpoint *s)
+{
+    return s->cfg.peer_channels + (s->p65 ? P65_CHANNEL_OFFSET : 0);
 }
 
 static void send_token(Best1700Hifi4Endpoint *s)
@@ -223,7 +237,7 @@ static void send_token(Best1700Hifi4Endpoint *s)
     stl_le_p(record + 8, s->tokens[s->token_head]);
     record[16] = 1;
     if (!write_mem(s, s->cfg.peer_records, record, sizeof(record)) ||
-        !write32(s, s->cfg.peer_channels + 4, s->cfg.peer_records)) {
+        !write32(s, peer_channel(s) + 4, s->cfg.peer_records)) {
         return;
     }
     s->token_head = (s->token_head + 1) % TOKEN_LIMIT;
@@ -248,14 +262,26 @@ static bool publish_peer(Best1700Hifi4Endpoint *s)
     memcpy(config, s->config_template, sizeof(config));
     stl_le_p(config + 4, c->mailbox_ap);
     stl_le_p(config + 8, c->mailbox_dsp);
-    stl_le_p(config + 0x3c, c->peer_channels);
-    stl_le_p(config + 0x40, c->peer_records);
-    stl_le_p(config + 0x50, c->resource_table);
-    stl_le_p(config + 0x54, c->resource_table + c->resource_size);
-    stl_le_p(channels, c->peer_config);
-    stl_le_p(channels + 0xc, c->peer_records);
-    stw_le_p(channels + 0x2c, lduw_le_p(config + 0x3a));
-    channels[0x33] = 1;
+    if (s->p65) {
+        uint8_t *channel = channels + P65_CHANNEL_OFFSET;
+        stl_le_p(config + 0x34, 0x00030002);
+        stl_le_p(config + 0x38, c->peer_channels);
+        stl_le_p(config + 0x3c, c->peer_records);
+        stl_le_p(config + 0x4c, c->resource_table);
+        stl_le_p(config + 0x50, c->resource_table + c->resource_size);
+        stl_le_p(channel, c->peer_config);
+        channel[0x2b] = 1;
+        channel[0x2f] = 1;
+    } else {
+        stl_le_p(config + 0x3c, c->peer_channels);
+        stl_le_p(config + 0x40, c->peer_records);
+        stl_le_p(config + 0x50, c->resource_table);
+        stl_le_p(config + 0x54, c->resource_table + c->resource_size);
+        stl_le_p(channels, c->peer_config);
+        stl_le_p(channels + 0xc, c->peer_records);
+        stw_le_p(channels + 0x2c, lduw_le_p(config + 0x3a));
+        channels[0x33] = 1;
+    }
 
     /* The peer advertises one RPMsg vdev. The AP owns ring 1 and DRIVER_OK. */
     stl_le_p(resource + 0x10, 0x48);
@@ -273,8 +299,9 @@ static bool publish_peer(Best1700Hifi4Endpoint *s)
     stl_le_p(resource + 0x70, UINT32_MAX);
     stl_le_p(resource + 0x90, c->buffer_size);
     if (!write_mem(s, c->vring, zero, buffer_bytes) ||
-        !write_mem(s, c->peer_config, config, sizeof(config)) ||
-        !write_mem(s, c->peer_channels, channels, sizeof(channels)) ||
+        !write_mem(s, c->peer_config, config, s->p65 ? P65_CFG_SIZE : CFG_SIZE) ||
+        !write_mem(s, c->peer_channels, channels,
+                   s->p65 ? P65_CHANNEL_SIZE * 2 : sizeof(channels)) ||
         !write_mem(s, c->resource_table, rsc, c->resource_size) ||
         !write32(s, c->mailbox_dsp, c->peer_config)) {
         return false;
@@ -688,9 +715,9 @@ static void receive_ipc(Best1700Hifi4Endpoint *s)
         return;
     }
     if ((cfg & 3) || cfg > UINT32_MAX - CFG_SIZE ||
-        !read32(s, cfg + 0x3c, &channels) || !channels ||
-        (channels & 3) || channels > UINT32_MAX - CHANNEL_SIZE ||
-        !read32(s, channels + 4, &node)) {
+        !read32(s, cfg + (s->p65 ? 0x38 : 0x3c), &channels) || !channels ||
+        (channels & 3) || channels > UINT32_MAX - 2 * CHANNEL_SIZE ||
+        !read32(s, channels + (s->p65 ? P65_CHANNEL_OFFSET : 0) + 4, &node)) {
         fail(s, "guest IPC configuration pointer is invalid");
         return;
     }
@@ -735,7 +762,7 @@ static void peer_tick(void *opaque)
     if (s->pending & DSP_DONE) {
         s->pending &= ~DSP_DONE;
         s->tx_busy = false;
-        if (!write32(s, s->cfg.peer_channels + 4, 0)) {
+        if (!write32(s, peer_channel(s) + 4, 0)) {
             return;
         }
     }
@@ -762,7 +789,9 @@ static void peer_tick(void *opaque)
         }
         receive_rpmsg(s);
         send_replies(s);
-        if (!s->ns_sent && !s->error) {
+        if (s->p65) {
+            s->service_ready = s->rpc_connected;
+        } else if (!s->ns_sent && !s->error) {
             uint8_t ns[RPMSG_NS_SIZE] = { 0 };
             memcpy(ns, s->cfg.service_name, sizeof(s->cfg.service_name));
             stl_le_p(ns + 32, s->cfg.service_address);
@@ -1100,6 +1129,62 @@ Best1700Hifi4Endpoint *best1700_hifi4_new(AddressSpace *as,
     return s;
 }
 
+Best1700Hifi4Endpoint *best1502p_media_new(AddressSpace *as,
+                                          const char *chardev,
+                                          qemu_irq rx_irq, qemu_irq done_irq,
+                                          Error **errp)
+{
+    Chardev *chr = qemu_chr_find(chardev);
+    Best1700Hifi4Endpoint *s;
+
+    if (!chr) {
+        error_setg(errp, "P65 media requires an existing chardev");
+        return NULL;
+    }
+    s = g_new0(Best1700Hifi4Endpoint, 1);
+    s->p65 = true;
+    s->as = as;
+    s->rx_irq = rx_irq;
+    s->done_irq = done_irq;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, peer_tick, s);
+    s->rpc_in = g_byte_array_new();
+    s->rpc_out = g_byte_array_new();
+    s->cfg = (Hifi4Config) {
+        /* MCU C1 channel configuration and RPTUN RAM from P65 3.100.043. */
+        .mailbox_ap = 0x2019ffa0,
+        .mailbox_dsp = 0x2019ffa4,
+        .peer_config = 0x2000d4f8,
+        .peer_channels = 0x2000d558,
+        .peer_records = 0x2000d5b8,
+        .resource_table = 0x200001c0,
+        .resource_size = RSC_SIZE,
+        .vring = 0x20008d40,
+        .vring_num = 16,
+        .buffer_size = 512,
+        .features = 7,
+        .notify_mask = 0xffffff00u,
+        .start_token = 0xffffff11u,
+        .panic_token = 0xffffff10u,
+        .timeout_ms = 20000,
+        .service_name = "md:audio",
+    };
+    s->rsc = s->cfg.resource_table;
+    s->resource_template = g_malloc0(RSC_SIZE);
+    stl_le_p(s->resource_template, 1);
+    stl_le_p(s->resource_template + 4, 1);
+    stl_le_p(s->resource_template + 0x1c, s->cfg.vring);
+    stl_le_p(s->resource_template + 0x20, 0x4000);
+    stl_le_p(s->resource_template + 0x98, 0x01010100);
+    if (!qemu_chr_fe_init(&s->rpc, chr, errp)) {
+        best1700_hifi4_free(s);
+        return NULL;
+    }
+    s->rpc_attached = true;
+    qemu_chr_fe_set_handlers(&s->rpc, rpc_can_read, rpc_read, rpc_event,
+                             NULL, s, NULL, true);
+    return s;
+}
+
 void best1700_hifi4_start(Best1700Hifi4Endpoint *s, uint32_t vector)
 {
     if (!s || s->started) {
@@ -1141,7 +1226,7 @@ void best1700_hifi4_reset(Best1700Hifi4Endpoint *s)
     rpc_frame(s, 2, 0, 0, NULL, 0);
     s->resets++;
     write32(s, s->cfg.mailbox_dsp, 0);
-    write32(s, s->cfg.peer_channels + 4, 0);
+    write32(s, peer_channel(s) + 4, 0);
     update_irq(s);
 }
 

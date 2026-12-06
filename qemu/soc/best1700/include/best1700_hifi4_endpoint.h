@@ -16,6 +16,10 @@ Best1700Hifi4Endpoint *best1700_hifi4_new(AddressSpace *as,
                                         const char *audio_image,
                                         qemu_irq rx_irq, qemu_irq done_irq,
                                         Error **errp);
+Best1700Hifi4Endpoint *best1502p_media_new(AddressSpace *as,
+                                          const char *chardev,
+                                          qemu_irq rx_irq, qemu_irq done_irq,
+                                          Error **errp);
 void best1700_hifi4_start(Best1700Hifi4Endpoint *s, uint32_t vector);
 void best1700_hifi4_pause(Best1700Hifi4Endpoint *s, bool paused);
 void best1700_hifi4_reset(Best1700Hifi4Endpoint *s);
