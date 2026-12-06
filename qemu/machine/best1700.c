@@ -267,6 +267,8 @@ typedef struct Best1700Core {
     uint32_t sysctrl_regs[BEST1700_SYSCTRL_SIZE / sizeof(uint32_t)];
     uint32_t sysctrl_reads;
     uint32_t sysctrl_writes;
+    /* Virtual time at which the LPU reports the PLL switch complete. */
+    int64_t lpu_pll_ready_ns;
     Best1700Memsc *sys_memsc;
     Best1700Hifi4Endpoint *hifi4;
     Best1700M55Ipc *m55_ipc;
@@ -1040,6 +1042,52 @@ static uint64_t best1700_fast_ticks(Best1700Core *core)
                                       NANOSECONDS_PER_SECOND);
 }
 
+/*
+ * SYS CMU WAKEUP_CLK_CFG (same layout as the BTH copy): [4:0] PLL wait
+ * ticks, bit 5/6 automatic switch to 26M/PLL after wake, bit 7/8 LPU
+ * status "26M/PLL switch complete", bit 9 AUTO_MID. The status bits are
+ * hardware inputs; firmware rewrites the configuration on every sleep pass
+ * and polls hal_cmu_lpu_busy() = (AUTO_SWITCH26 && !STATUS_26M) ||
+ * (AUTO_SWITCHPLL && !STATUS_PLL) before it may sleep. Storing them as
+ * plain RAM kept the AP spinning in its idle loop without ever reaching WFI.
+ *
+ * This model never stops the 26M oscillator (AP sleep is a WFI halt with
+ * clocks running), so the 26M switch is always complete. PLL readiness
+ * follows the programmed wait like the BEST1502P LPU: 32 kHz ticks from
+ * the moment AUTO_SWITCHPLL is enabled; no instantaneous lock is assumed.
+ */
+#define BEST1700_CMU_WAKEUP_CLK_CFG 0x8c
+#define BEST1700_LPU_TIMER_WTPLL_MASK 0x1fu
+#define BEST1700_LPU_AUTO_SWITCHPLL (1u << 6)
+#define BEST1700_LPU_STATUS_26M (1u << 7)
+#define BEST1700_LPU_STATUS_PLL (1u << 8)
+#define BEST1700_LPU_TICK_NS 31250
+
+static uint32_t best1700_lpu_status(Best1700Core *core)
+{
+    uint32_t status = BEST1700_LPU_STATUS_26M;
+
+    if (core->lpu_pll_ready_ns &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= core->lpu_pll_ready_ns) {
+        status |= BEST1700_LPU_STATUS_PLL;
+    }
+    return status;
+}
+
+static void best1700_lpu_configure(Best1700Core *core, uint32_t previous,
+                                   uint32_t next)
+{
+    if (!(next & BEST1700_LPU_AUTO_SWITCHPLL)) {
+        core->lpu_pll_ready_ns = 0;
+    } else if ((previous ^ next) & (BEST1700_LPU_AUTO_SWITCHPLL |
+                                    BEST1700_LPU_TIMER_WTPLL_MASK)) {
+        unsigned ticks = MAX(next & BEST1700_LPU_TIMER_WTPLL_MASK, 1u);
+
+        core->lpu_pll_ready_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                 (int64_t)ticks * BEST1700_LPU_TICK_NS;
+    }
+}
+
 static uint64_t best1700_sysctrl_read(void *opaque, hwaddr addr, unsigned size)
 {
     Best1700Core *core = opaque;
@@ -1063,7 +1111,10 @@ static uint64_t best1700_sysctrl_read(void *opaque, hwaddr addr, unsigned size)
     }
     /* Both halves of the free-running counter use the virtual timebase,
      * including while the CPU sleeps between timer interrupts. */
-    if ((addr & ~3u) == 0x288) {
+    if ((addr & ~3u) == BEST1700_CMU_WAKEUP_CLK_CFG) {
+        value = (value & ~(BEST1700_LPU_STATUS_26M | BEST1700_LPU_STATUS_PLL)) |
+                best1700_lpu_status(core);
+    } else if ((addr & ~3u) == 0x288) {
         value = best1700_fast_ticks(core);
     } else if ((addr & ~3u) == 0x28c) {
         value = best1700_fast_ticks(core) >> 32;
@@ -1144,6 +1195,17 @@ static void best1700_sysctrl_write(void *opaque, hwaddr addr, uint64_t value,
     }
     if (addr == 0xe0 && !(addr & 3) && size == 4) {
         /* SYS MEMSC_STATUS is read-only. */
+        return;
+    }
+    if ((addr & ~3u) == BEST1700_CMU_WAKEUP_CLK_CFG) {
+        uint32_t previous = *reg;
+        uint32_t next = (previous & ~(mask << shift)) |
+                        (((uint32_t)value & mask) << shift);
+
+        /* Status bits are read-only hardware completion inputs. */
+        next &= ~(BEST1700_LPU_STATUS_26M | BEST1700_LPU_STATUS_PLL);
+        best1700_lpu_configure(core, previous, next);
+        *reg = next;
         return;
     }
     *reg = (*reg & ~(mask << shift)) | ((uint32_t)value << shift);
