@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the opt-in X timer pair, media transport and ISPI identity without vendor images."""
 import argparse
+import json
 from pathlib import Path
 import queue
 import socket
@@ -68,6 +69,43 @@ def check_media(cmd, irqs, listener):
         cmd(f'writew {tx + 0x82:#x} 2')
         step()
         assert cmd(f'readw {tx + 0x9a:#x}') == 1
+
+
+def check_o65(qemu, kernel):
+    machine = ('miband-best1502p,best1502x=on,o65-crown=on,o65-virtual-gauge=on,'
+               'display-width=432,display-height=514,charger-model=on,charger-i2c-bus=1,charger-probe-revision=1')
+    command = [qemu, '-M', machine, '-kernel', str(kernel), '-display', 'none', '-S',
+               '-monitor', 'none', '-serial', 'none', '-serial', 'none', '-qmp', 'stdio']
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        def call(action, **arguments):
+            print(json.dumps(dict(execute=action, arguments=arguments)), file=proc.stdin, flush=True)
+            while True:
+                reply = json.loads(proc.stdout.readline())
+                if 'event' not in reply:
+                    return reply
+
+        def get(name):
+            return call('qom-get', path='/machine', property=name)['return']
+
+        def put(name, value):
+            return call('qom-set', path='/machine', property=name, value=value)
+
+        try:
+            assert 'QMP' in json.loads(proc.stdout.readline())
+            assert 'return' in call('qmp_capabilities')
+            assert get('crown-pending') == 0
+            for invalid in (-9, 0, 9):
+                assert 'error' in put('crown-steps', invalid)
+            for n in (8, -8, -8, 8):
+                assert 'return' in put('crown-steps', n)
+            assert 'error' in put('crown-steps', 1)
+            assert get('crown-pending') == 32
+            assert 'return' in put('charger-state', dict(level=42, charging=True))
+            assert 'error' in put('charger-state', dict(level=101, charging=False))
+            assert get('charger-state') == {'level': 42, 'charging': True, 'level-adjustable': True}
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 def check(qemu, kernel, variant, listener=None):
@@ -146,6 +184,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         kernel = Path(tmp) / 'ap.bin'
         kernel.write_bytes(bytes(256))
+        check_o65(args.qemu, kernel)
         for variant in (False, True):
             check(args.qemu, kernel, variant)
         with socket.socket() as listener:
@@ -153,4 +192,4 @@ if __name__ == '__main__':
             listener.listen(1)
             listener.settimeout(5)
             check(args.qemu, kernel, True, listener)
-    print('PASS P/X PMU, calibration, X TIMER2 IRQ12/13, media rings and IRQ36')
+    print('PASS O65 crown and gauge, P/X PMU, calibration, X TIMER2 IRQ12/13, media rings and IRQ36')

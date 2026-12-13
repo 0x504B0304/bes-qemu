@@ -38,6 +38,7 @@
 #include "best1502p_memsc.h"
 #include "best1502p_aon_reset.h"
 #include "best1502p_lpu.h"
+#include "miband_keyboard.h"
 #include "miband_gpu.h"
 #include "miband_lcdc.h"
 #include "miband_panel_device.h"
@@ -222,6 +223,14 @@ struct Best1502pMachineState {
     bool charger_model;
     uint32_t charger_i2c_bus, charger_probe_revision;
     uint32_t charger_device_id;
+    bool o65_virtual_gauge;
+    bool o65_crown;
+    struct {
+        bool down, selected, data, output;
+        uint8_t bits, shift, command, regs[128], head, count;
+        int8_t queue[32];
+        QEMUTimer *timer;
+    } ots;
     MiBandZinitix touch;
     MiBandTouchInput touch_input;
     uint32_t touch_chip_id, touch_i2c_bus, touch_address, touch_irq_pin;
@@ -230,6 +239,136 @@ struct Best1502pMachineState {
 
 #define TYPE_BEST1502P_MACHINE MACHINE_TYPE_NAME("miband-best1502p")
 OBJECT_DECLARE_SIMPLE_TYPE(Best1502pMachineState, BEST1502P_MACHINE)
+
+/* O65 bit-bangs a three-wire optical sensor on GPIO72..74, MSB first.
+ * A falling chip select starts a command, switching SDIO to input starts
+ * a read. The driver consumes Y low then Y high before rearming IRQ45. */
+#define O65_SDIO 72
+#define O65_MOTION 45
+#define O65_KEY_LEVEL 0x40086040u
+
+static void o65_button(DeviceState *dev, bool down)
+{
+    Best1502pMachineState *s = container_of(SYS_BUS_DEVICE(dev), Best1502pMachineState, armv7m.parent_obj);
+    if (s->ots.down != down) {
+        s->ots.down = down;
+        best1502p_ispi_power_key(&s->ispi_state, down);
+    }
+}
+
+static void o65_motion(void *opaque)
+{
+    Best1502pMachineState *s = opaque;
+    if (s->ots.count) {
+        miband_gpio_set_input(&s->gpio, O65_MOTION, false);
+        miband_gpio_raise_edge(&s->gpio, O65_MOTION);
+    }
+}
+
+static void o65_select(void *opaque, bool output, bool high)
+{
+    Best1502pMachineState *s = opaque;
+    s->ots.selected = output && !high;
+    s->ots.bits = 0;
+    s->ots.shift = 0;
+}
+
+static void o65_data(void *opaque, bool output, bool high)
+{
+    Best1502pMachineState *s = opaque;
+    s->ots.data = high;
+    s->ots.output = output;
+}
+
+static uint8_t o65_read(Best1502pMachineState *s, uint8_t reg)
+{
+    int16_t dy = s->ots.count ? s->ots.queue[s->ots.head] * 128 : 0;
+    switch (reg) {
+    case 0: return 0x35;
+    case 2: return s->ots.count ? 0x80 : 0;
+    case 6: case 8: return 0;
+    case 7: return dy & 0xff;
+    case 9:
+        if (s->ots.count) {
+            s->ots.head = (s->ots.head + 1) % ARRAY_SIZE(s->ots.queue);
+            s->ots.count--;
+            miband_gpio_set_input(&s->gpio, O65_MOTION, true);
+            if (s->ots.count) {
+                timer_mod(s->ots.timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 30);
+            }
+        }
+        return (uint16_t)dy >> 8;
+    default: return s->ots.regs[reg];
+    }
+}
+
+static void o65_clock(void *opaque, bool output, bool high)
+{
+    Best1502pMachineState *s = opaque;
+    if (!s->ots.selected || !output || !high || s->ots.bits >= 16) {
+        return;
+    }
+    if (s->ots.output) {
+        s->ots.shift = (s->ots.shift << 1) | s->ots.data;
+        if (s->ots.bits == 7) {
+            s->ots.command = s->ots.shift;
+        } else if (s->ots.bits == 15 && (s->ots.command & 0x80)) {
+            s->ots.regs[s->ots.command & 0x7f] = s->ots.shift;
+        }
+    } else if (s->ots.bits >= 8) {
+        if (s->ots.bits == 8) {
+            s->ots.shift = o65_read(s, s->ots.command & 0x7f);
+        }
+        miband_gpio_set_input(&s->gpio, O65_SDIO, s->ots.shift & 0x80);
+        s->ots.shift <<= 1;
+    }
+    s->ots.bits++;
+}
+
+static void o65_pending(Object *obj, Visitor *v, const char *name,
+                        void *opaque, Error **errp)
+{
+    uint32_t pending = BEST1502P_MACHINE(obj)->ots.count;
+    visit_type_uint32(v, name, &pending, errp);
+}
+
+static void o65_steps(Object *obj, Visitor *v, const char *name,
+                      void *opaque, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    int32_t steps;
+    if (!visit_type_int32(v, name, &steps, errp)) {
+        return;
+    }
+    if (steps < -8 || !steps || steps > 8) {
+        error_setg(errp, "invalid crown step count");
+        return;
+    }
+    if (s->ots.count + abs(steps) > ARRAY_SIZE(s->ots.queue)) {
+        error_setg(errp, "optical crown queue is full");
+        return;
+    }
+    bool start = !s->ots.count;
+    for (int i = 0; i < abs(steps); i++) {
+        unsigned tail = (s->ots.head + s->ots.count++) % ARRAY_SIZE(s->ots.queue);
+        s->ots.queue[tail] = steps < 0 ? -1 : 1;
+    }
+    if (start) {
+        o65_motion(s);
+    }
+}
+
+static void o65_reset(void *opaque)
+{
+    Best1502pMachineState *s = opaque;
+    QEMUTimer *timer = s->ots.timer;
+    timer_del(timer);
+    memset(&s->ots, 0, sizeof(s->ots));
+    s->ots.timer = timer;
+    best1502p_ispi_power_key_reset(&s->ispi_state);
+    miband_gpio_set_input(&s->gpio, O65_MOTION, true);
+}
+
 
 /* Opt-in diagnostic wiring of the qualified VG-Lite 0x265/LCDC apertures.
  * Board dimensions come from launch configuration. Only guest-rendered
@@ -610,6 +749,11 @@ static uint64_t best1502p_mmio_read(void *opaque, hwaddr offset,
         return gpio_value;
     }
 
+    if (mmio->machine->o65_crown && size == 4 &&
+        mmio->base + offset == O65_KEY_LEVEL) {
+        return (value & ~(1u << 31)) |
+               (mmio->machine->ots.down ? 1u << 31 : 0);
+    }
     if (mmio->machine->display_width &&
         miband_gpio_read(&mmio->machine->gpio, mmio->base + offset,
                          size, &gpio_value)) {
@@ -971,7 +1115,7 @@ static void best1502p_get_charger_state(Object *obj, Visitor *v,
     Best1502pMachineState *s = BEST1502P_MACHINE(obj);
     int64_t level = s->charger.level;
     bool charging = s->charger.charging;
-    bool level_adjustable = false;
+    bool level_adjustable = s->best1502x && s->o65_virtual_gauge;
 
     if (!s->initialized || !s->charger_model) {
         error_setg(errp, "charger model is unavailable");
@@ -1015,7 +1159,8 @@ static void best1502p_set_charger_state(Object *obj, Visitor *v,
         error_setg(errp, "charger level must be an integer between 0 and 100");
         return;
     }
-    if (level != s->charger.level) {
+    if (level != s->charger.level &&
+        !(s->best1502x && s->o65_virtual_gauge)) {
         error_setg(errp, "battery percentage is unavailable: the guest fuel gauge is not connected to a modeled ADC source");
         return;
     }
@@ -1220,6 +1365,37 @@ static void best1502p_set_skip_binding(Object *obj, bool value, Error **errp)
         error_setg(errp, "diag-skip-binding is startup-only"); return;
     }
     s->diag_skip_binding = value;
+}
+
+/* Studio feeds the selected capacity through O65's soft gauge callback. */
+static bool best1502p_get_virtual_gauge(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->o65_virtual_gauge;
+}
+
+static void best1502p_set_virtual_gauge(Object *obj, bool value, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "o65-virtual-gauge is startup-only");
+        return;
+    }
+    s->o65_virtual_gauge = value;
+}
+
+static bool best1502p_get_crown(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->o65_crown;
+}
+
+static void best1502p_set_crown(Object *obj, bool value, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "o65-crown is startup-only");
+        return;
+    }
+    s->o65_crown = value;
 }
 
 static bool best1502p_get_charger_model(Object *obj, Error **errp)
@@ -1494,6 +1670,21 @@ static void best1502p_init(MachineState *machine)
     object_property_set_link(OBJECT(&s->armv7m), "memory",
                              OBJECT(sysmem), &error_fatal);
     sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+    if (s->o65_crown) {
+        if (!s->best1502x) {
+            error_report("o65-crown requires BEST1502X");
+            exit(1);
+        }
+        miband_keyboard_register(armv7m, Q_KEY_CODE_HOME, o65_button, &error_fatal);
+        miband_gpio_connect_output(&s->gpio, O65_SDIO, o65_data, s);
+        miband_gpio_connect_output(&s->gpio, O65_SDIO + 1, o65_clock, s);
+        miband_gpio_connect_output(&s->gpio, O65_SDIO + 2, o65_select, s);
+        s->ots.timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, o65_motion, s);
+        object_property_add(OBJECT(s), "crown-pending", "uint32", o65_pending, NULL, NULL, NULL);
+        object_property_add(OBJECT(s), "crown-steps", "int32", NULL, o65_steps, NULL, NULL);
+        qemu_register_reset(o65_reset, s);
+        o65_reset(s);
+    }
     if (s->bt_backend) {
         /* BEST1502P retains the BES1503 intersys register/descriptor ABI;
          * reference best1503.c wires TX32/33 and RX34/35 for both SoCs.
@@ -1628,6 +1819,11 @@ static void best1502p_class_init(ObjectClass *oc, void *data)
     object_class_property_add(oc, "flash-offset", "uint32",
                               best1502p_get_flash_offset,
                               best1502p_set_flash_offset, NULL, NULL);
+    object_class_property_add_bool(oc, "o65-crown", best1502p_get_crown,
+                                   best1502p_set_crown);
+    object_class_property_add_bool(oc, "o65-virtual-gauge",
+                                   best1502p_get_virtual_gauge,
+                                   best1502p_set_virtual_gauge);
     object_class_property_add_bool(oc, "charger-model",
                                    best1502p_get_charger_model,
                                    best1502p_set_charger_model);
