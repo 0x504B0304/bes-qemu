@@ -86,6 +86,7 @@
 #define BEST1502P_UART1_BASE     0x4000c000u
 #define BEST1502P_UART2_BASE     0x4000d000u
 #define BEST1502P_TIMER1_BASE    0x40084000u
+#define BEST1502X_TIMER2_BASE    0x40002000u
 #define BEST1502P_TIMER0_BASE    0x40003000u
 #define BEST1502P_TIMER1_SIZE    0x00000100u
 #define BEST1502P_AON_MEMSC_BASE 0x40080024u
@@ -164,6 +165,8 @@ struct Best1502pMachineState {
     Best1502pTimer timer1_state;
     MemoryRegion timer1;
     Best1502pTimer timer0_state;
+    MemoryRegion timer2;
+    Best1502pTimer timer2_state;
     MemoryRegion timer0;
     Best1502pIspi ispi_state;
     Best1502pLpu lpu;
@@ -195,6 +198,8 @@ struct Best1502pMachineState {
     Best1700DsiState dsi;
     MemoryRegion gpu_region, lcdc_region;
     char *resource_image;
+    bool best1502x;
+    bool yaffs_inband;
     GMappedFile *resource_map;
     MiBandNandDevice *nand;
     char *flash_state;
@@ -326,9 +331,10 @@ static void best1502p_nand_init(Best1502pMachineState *s, MemoryRegion *sysmem)
     }
     size_t length = g_mapped_file_get_length(s->resource_map);
     const uint8_t *image = (const uint8_t *)g_mapped_file_get_contents(s->resource_map);
-    if (length < 16 || memcmp(image, "-rom1fs-", 8) ||
+    if (length < 16 || (s->yaffs_inband ? length % s->nand_page_size != 0 :
+                        memcmp(image, "-rom1fs-", 8) != 0) ||
         length > (uint64_t)s->nand_page_size * s->nand_page_count) {
-        error_report("resource-image must be an in-band ROMFS fitting the NAND");
+        error_report("resource-image must match the configured filesystem and fit the NAND");
         exit(1);
     }
     MiBandNandGeometry geometry = {
@@ -499,9 +505,14 @@ static void best1502p_display_init(Best1502pMachineState *s, MemoryRegion *sysme
                     memory_region_get_ram_ptr(&s->psram), BEST1502P_PSRAM_SIZE,
                     memory_region_get_ram_ptr(&s->ram), BEST1502P_RAM_SIZE,
                     false, true);
-    /* BEST1502P SDK gcFEATURE_VG_MATH_PRECISION_FIX; also observed in
-     * native AP texture matrices (identity step=1 rather than 1/width). */
-    s->gpu.texture_texel_coordinates = true;
+    if (s->best1502x) {
+        miband_gpu_set_bus(&s->gpu, 0x40220000, 0x265, 0x2000, 0x413, 1,
+                           NULL, NULL);
+    }
+    /* BEST1502P uses texels (gcFEATURE_VG_MATH_PRECISION_FIX). The X AP
+     * submits normalized UVs, e.g. steps of 1/208 and 1/196 for a padded
+     * 208 x 196 INDEX8 texture. */
+    s->gpu.texture_texel_coordinates = !s->best1502x;
     miband_gpu_connect_irq(&s->gpu, qdev_get_gpio_in(DEVICE(&s->armv7m), 70));
     miband_gpu_connect_lcdc(&s->gpu, &s->lcdc, false);
     memory_region_init_io(&s->gpu_region, OBJECT(s), &best1502p_gpu_ops,
@@ -586,6 +597,10 @@ static uint64_t best1502p_mmio_read(void *opaque, hwaddr offset,
         mmio->base + offset < 0x40501000 &&
         miband_flash_read(mmio->machine->nand_ctrl, mmio->base + offset,
                           mmio->base + offset == 0x40500010 ? 4 : size, &gpio_value)) {
+        /* The X variant extracts TX free slots from STATUS[12:8]. */
+        if (mmio->machine->best1502x && mmio->base + offset == 0x4050000c) {
+            return (gpio_value & 0xff) | ((gpio_value >> 1) & 0x1f00);
+        }
         return gpio_value;
     }
 
@@ -1138,6 +1153,36 @@ static void best1502p_set_firmware(Object *obj, const char *value, Error **errp)
     s->firmware_profile = g_strdup(value);
 }
 
+static bool best1502p_get_best1502x(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->best1502x;
+}
+
+static void best1502p_set_best1502x(Object *obj, bool enabled, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "best1502x is startup-only");
+        return;
+    }
+    s->best1502x = enabled;
+}
+
+static bool best1502p_get_yaffs_inband(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->yaffs_inband;
+}
+
+static void best1502p_set_yaffs_inband(Object *obj, bool enabled, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "yaffs-inband is startup-only");
+        return;
+    }
+    s->yaffs_inband = enabled;
+}
+
 static bool best1502p_get_skip_binding(Object *obj, Error **errp)
 {
     return BEST1502P_MACHINE(obj)->diag_skip_binding;
@@ -1335,6 +1380,10 @@ static void best1502p_init(MachineState *machine)
                                         &s->timer0, 2);
 
     best1502p_ispi_init(&s->ispi_state);
+    if (s->best1502x) {
+        /* BEST1502X reads CS3 register 0 and compares bits 15:4 to 0x152. */
+        s->ispi_state.pmu_id = 0x1520;
+    }
     best1502p_lpu_init(&s->lpu, sysmem);
     for (unsigned ch = 0; ch < 8; ch++) {
         if (s->gpadc_input[ch] > UINT16_MAX && s->gpadc_input[ch] != UINT32_MAX) {
@@ -1353,6 +1402,11 @@ static void best1502p_init(MachineState *machine)
     best1502p_nor_init(&s->nor_state,
                        memory_region_get_ram_ptr(&s->flash),
                        BEST1502P_FLASH_SIZE);
+    if (s->best1502x) {
+        /* Single 8 MiB die, JEDEC C8 60 17, three-byte RDID. */
+        s->nor_state.single_die = true;
+        s->nor_state.jedec_id[2] = 0x17;
+    }
     best1502p_spi_set_nor(&s->spi0_state, &s->nor_state);
     memory_region_init_io(&s->spi0, NULL, &best1502p_spi_ops,
                           &s->spi0_state, "best1502p.spi0",
@@ -1363,16 +1417,20 @@ static void best1502p_init(MachineState *machine)
     /* SDK cache control windows are outside the peripheral aperture.  Map
      * them as observable register banks so cache setup can proceed without a
      * bus fault; detailed cache semantics remain a separate SoC task. */
+    /* BEST1502X boot code accesses two separate cache register banks. */
+    uint32_t icache = s->best1502x ? 0x07ffa000u : BEST1502P_ICACHE_BASE;
+    uint32_t dcache = s->best1502x ? 0x07ffc000u : BEST1502P_DCACHE_BASE;
+    uint32_t cache_size = s->best1502x ? 0x1000 : BEST1502P_CACHE_SIZE;
     s->icache_state = (Best1502pMmio) { .machine = s,
-                                        .base = BEST1502P_ICACHE_BASE };
+                                        .base = icache };
     memory_region_init_io(&s->icache_mmio, NULL, &best1502p_mmio_ops,
-                          &s->icache_state, "best1502p.icache", BEST1502P_CACHE_SIZE);
-    memory_region_add_subregion(sysmem, BEST1502P_ICACHE_BASE, &s->icache_mmio);
+                          &s->icache_state, "best1502p.icache", cache_size);
+    memory_region_add_subregion(sysmem, icache, &s->icache_mmio);
     s->dcache_state = (Best1502pMmio) { .machine = s,
-                                        .base = BEST1502P_DCACHE_BASE };
+                                        .base = dcache };
     memory_region_init_io(&s->dcache_mmio, NULL, &best1502p_mmio_ops,
-                          &s->dcache_state, "best1502p.dcache", BEST1502P_CACHE_SIZE);
-    memory_region_add_subregion(sysmem, BEST1502P_DCACHE_BASE, &s->dcache_mmio);
+                          &s->dcache_state, "best1502p.dcache", cache_size);
+    memory_region_add_subregion(sysmem, dcache, &s->dcache_mmio);
 
     s->sysclk = clock_new(OBJECT(machine), "SYSCLK");
     clock_set_hz(s->sysclk, 100000000);
@@ -1453,8 +1511,19 @@ static void best1502p_init(MachineState *machine)
                        qemu_allocate_irq(best1502p_uart_irq, &s->uart_irq[0], 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->uart2), 0,
                        qemu_allocate_irq(best1502p_uart_irq, &s->uart_irq[1], 0));
-    /* The AP selects AON channel 1 on IRQ 46. Other timer IRQ routes
-     * remain unconnected until qualified. */
+    /* The X AP programs the fast timer pair for delayed DSI wake and
+     * framebuffer submission. Its timer table routes channels to IRQ12/13. */
+    if (s->best1502x) {
+        best1502p_timer_init(&s->timer2_state, &s->timer2,
+                             "best1502x.timer2", BEST1502X_TIMER2_BASE,
+                             6000000, 6000000);
+        memory_region_add_subregion_overlap(sysmem, BEST1502X_TIMER2_BASE,
+                                            &s->timer2, 2);
+        for (unsigned ch = 0; ch < 2; ch++) {
+            s->timer2_state.channel[ch].irq = qdev_get_gpio_in(armv7m, 12 + ch);
+        }
+    }
+    /* The AP selects AON channel 1 on IRQ 46. */
     s->timer1_state.channel[1].irq = qdev_get_gpio_in(armv7m, 46);
     /* The unified PMU handler uses external interrupt 42. Charger insertion
      * and removal are enabled/acknowledged through the ISPI register bus. */
@@ -1498,6 +1567,12 @@ static void best1502p_class_init(ObjectClass *oc, void *data)
     mc->max_cpus = 1;
     object_class_property_add_str(oc, "firmware-profile", best1502p_get_firmware,
                                   best1502p_set_firmware);
+    object_class_property_add_bool(oc, "best1502x",
+                                   best1502p_get_best1502x,
+                                   best1502p_set_best1502x);
+    object_class_property_add_bool(oc, "yaffs-inband",
+                                   best1502p_get_yaffs_inband,
+                                   best1502p_set_yaffs_inband);
     object_class_property_add_bool(oc, "diag-skip-binding", best1502p_get_skip_binding,
                                    best1502p_set_skip_binding);
     object_class_property_add_str(oc, "resource-image", best1502p_get_resource,

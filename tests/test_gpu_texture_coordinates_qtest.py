@@ -1,26 +1,35 @@
 #!/usr/bin/env python3
-"""Pixel oracles for BEST1502P texel and BEST1503 normalized texture matrices."""
+"""Pixel oracles for BEST1502P texel and BEST1502X/BEST1503 normalized texture matrices."""
 import argparse
-import select
+import queue
 import struct
 import subprocess
+import threading
 
 from test_gpu_bgr24_texture_qtest import fp, path_rectangle, state
 
 
-def check(qemu, ap, texels):
-    machine = ('miband-best1502p,display-width=432,display-height=514,display-te-pin=65'
-               if texels else 'bes1503,gpu-render-index8=on,gpu-ack-no-render=off')
+def check(qemu, ap, machine, texels):
     proc = subprocess.Popen([qemu, '-M', machine, '-kernel', ap,
         '-display', 'none', '-monitor', 'none', '-serial', 'none', '-serial', 'none',
         '-accel', 'qtest', '-qtest', 'stdio'], stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
+    # Windows select() cannot wait on a subprocess pipe.
+    replies = queue.Queue()
+
+    def reader():
+        for line in proc.stdout:
+            replies.put(line.strip())
+        replies.put('EOF')
+
+    worker = threading.Thread(target=reader, daemon=True)
+    worker.start()
+
     def command(text):
         proc.stdin.write(text + '\n')
         proc.stdin.flush()
-        assert select.select([proc.stdout], [], [], 10)[0], 'QTest timeout'
-        result = proc.stdout.readline().strip()
+        result = replies.get(timeout=10)
         assert result.startswith('OK'), (text, result)
         return result[2:].strip()
 
@@ -73,7 +82,7 @@ def check(qemu, ap, texels):
                                      if 0 <= sx < 3 and 0 <= sy < 2 else background)
                 actual = bytes.fromhex(command(f'read {target-8:#x} 106').removeprefix('0x'))
                 assert actual == b'\x9d'*8 + expected + b'\x9d'*8, (texels, path, rotated, actual.hex(), expected.hex())
-                print(f'PASS texels={texels} path={path} rotated={rotated}', flush=True)
+                print(f'PASS {machine} texels={texels} path={path} rotated={rotated}', flush=True)
     finally:
         proc.terminate()
         try:
@@ -81,6 +90,7 @@ def check(qemu, ap, texels):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
+        worker.join(timeout=2)
 
 
 if __name__ == '__main__':
@@ -88,5 +98,7 @@ if __name__ == '__main__':
     p.add_argument('qemu')
     p.add_argument('ap_image')
     args = p.parse_args()
-    for texel_mode in (False, True):
-        check(args.qemu, args.ap_image, texel_mode)
+    board = 'miband-best1502p,display-width=432,display-height=514,display-te-pin=65'
+    check(args.qemu, args.ap_image, 'bes1503,gpu-render-index8=on,gpu-ack-no-render=off', False)
+    check(args.qemu, args.ap_image, board, True)
+    check(args.qemu, args.ap_image, board + ',best1502x=on', False)

@@ -184,13 +184,16 @@ bool miband_panel_dcs_write(MiBandPanelDevice *panel, uint8_t command,
         return false;
     }
     if (command == 0x51 || command == 0x35) {
-        if (length != 1 || (command == 0x35 && data[0] > 1)) {
+        /* RM690C0 uses 35 02 for TE. Report vertical sync on GET_SIGNAL_MODE. */
+        bool vertical_te = command == 0x35 && length == 1 &&
+                           panel->id == 0x350220 && data[0] == 2;
+        if (length != 1 || (command == 0x35 && data[0] > 1 && !vertical_te)) {
             return false;
         }
         if (command == 0x51) {
             panel->brightness = data[0];
         } else {
-            panel->te_mode = data[0];
+            panel->te_mode = vertical_te ? 0 : data[0];
         }
     }
     panel_command(panel, command, false);

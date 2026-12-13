@@ -58,6 +58,18 @@ int main(void) {
     assert(miband_panel_dcs_read(panel, 0x0e, reply, 1) == 1 && reply[0] == 0xc0);
     parameter = 2;
     assert(!miband_panel_dcs_write(panel, 0x35, &parameter, 1));
+    MiBandPanelDevice *rm = miband_panel_new(0x350220, 432, 514);
+    MiBandPanelEndpoint rm_ep = miband_panel_endpoint(rm);
+    miband_panel_connect_te(rm, NULL, edge);
+    unsigned before = edges;
+    assert(miband_panel_dcs_write(rm, 0x35, &parameter, 1));
+    assert(miband_panel_dcs_read(rm, 0x0e, reply, 1) == 1 && reply[0] == 0x80);
+    rm_ep.tick(rm_ep.opaque);
+    assert(edges == before + 1);
+    assert(miband_panel_dcs_write(rm, 0x34, NULL, 0));
+    rm_ep.tick(rm_ep.opaque);
+    assert(edges == before + 1);
+    miband_panel_free(rm);
     parameter = 0x7f;
     assert(miband_panel_dcs_write(panel, 0x51, &parameter, 1));
     assert(miband_panel_dcs_read(panel, 0x52, reply, 1) == 1 && reply[0] == 0x7f);

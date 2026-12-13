@@ -68,7 +68,7 @@ unsigned best1502p_nor_execute(Best1502pNor *nor, uint8_t opcode,
          * nibble from each die.  Encode each nibble on a full byte (the
          * silicon returns 0xNN for a nibble N) so the firmware's conversion
          * produces the configured JEDEC ID. */
-        if (rx_capacity >= 6) {
+        if (!nor->single_die && rx_capacity >= 6) {
             for (unsigned i = 0; i < 3; i++) {
                 rx[i * 2] = (nor->jedec_id[i] >> 4) * 0x11;
                 rx[i * 2 + 1] = (nor->jedec_id[i] & 0x0f) * 0x11;

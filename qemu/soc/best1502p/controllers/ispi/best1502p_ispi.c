@@ -345,7 +345,7 @@ static void best1502p_ispi_reset(void *opaque)
     ispi->charger_connected = connected;
     ispi->device_regs[ISPI_PMU_CS][0][PMU_CHARGER_STATUS] = connected ? PMU_AC_ON : 0;
     pmu_update_irq(ispi);
-    ispi->device_regs[ISPI_PMU_CS][0][0] = 0xc0d0;
+    ispi->device_regs[ISPI_PMU_CS][0][0] = ispi->pmu_id;
     ispi->device_regs[ISPI_PMU_CS][0][0x61] = 1;
 }
 
@@ -396,7 +396,8 @@ void best1502p_ispi_init(Best1502pIspi *ispi)
     /* reference's boot path compares the returned value shifted right by four
      * against 0xC0D (observed at 0x0c0c1e90), so its PMU identity is 0xC0D0.
      * This is intentionally separate from the BEST1503 value (0x1530). */
-    ispi->device_regs[ISPI_PMU_CS][0][0] = 0xc0d0;
+    ispi->pmu_id = 0xc0d0;
+    ispi->device_regs[ISPI_PMU_CS][0][0] = ispi->pmu_id;
     qemu_get_timedate(&calendar, 0);
     ispi->rtc_base_seconds = mktimegm(&calendar);
     ispi->rtc_start_ns = qemu_clock_get_ns(rtc_clock);
@@ -470,7 +471,13 @@ bool best1502p_ispi_write(Best1502pIspi *ispi, hwaddr offset,
             }
         }
         if (ispi->chip_select == ISPI_PMU_CS && page == 0 && reg == 0) {
-            data = 0xc0d0;
+            data = ispi->pmu_id;
+        }
+        /* BEST1502X analog calibration: CS1 0x81[1:0] starts the
+         * conversion. Model completion synchronously on status bit 2. */
+        if (ispi->pmu_id == 0x1520 && ispi->chip_select == 1 &&
+            reg == 0x84 && (ispi->device_regs[1][page][0x81] & 3) == 3) {
+            data |= 1u << 2;
         }
         ispi->rx_data = (uint32_t)data << ISPI_COMMAND_SHIFT;
         ispi_trace(ispi, "read", command, reg, page, data);

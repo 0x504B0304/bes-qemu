@@ -38,6 +38,7 @@ typedef struct Best1502pIspi {
     uint8_t rtc_image_digest[32];
     QEMUTimer *rtc_checkpoint;
     Notifier rtc_exit;
+    uint16_t pmu_id;
 } Best1502pIspi;
 
 void best1502p_ispi_init(Best1502pIspi *ispi);
