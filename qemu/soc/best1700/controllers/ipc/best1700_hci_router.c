@@ -82,6 +82,7 @@ static void publish(Best1700HciRouter *s)
     memory_region_set_dirty(&s->receive, 0, 16 + length);
     s->head = (s->head + 1) % QUEUE_MAX;
     s->count--;
+    miband_hci_bridge_resume_virtual(s->bridge);
     s->active = true;
     best1700_btc_ipc_raise_external(s->ipc, BEST1700_BTC_IPC_SYS, 0);
 }
@@ -92,6 +93,7 @@ static void receive_ready(void *opaque)
     uint8_t packet[PACKET_MAX];
     unsigned length;
     while (!s->failed && !s->closed &&
+           (s->count < QUEUE_MAX || !miband_hci_bridge_is_virtual(s->bridge)) &&
            (length = miband_hci_bridge_next_packet(s->bridge, packet))) {
         if ((packet[0] != 2 && packet[0] != 4) || s->count == QUEUE_MAX) {
             router_fail(s, "invalid packet type or receive queue exhausted");
@@ -269,8 +271,9 @@ Best1700HciRouter *best1700_hci_router_new(Object *owner, AddressSpace *cp,
         }
         s->native[opcode] = true;
     }
-    if (!backend || !g_str_has_prefix(backend, "host-bridge-v2:")) {
-        error_setg(errp, "external HCI requires an authenticated bridge session");
+    if (!backend || (!g_str_has_prefix(backend, "host-bridge-v2:") &&
+                     !g_str_has_prefix(backend, "virtual-h4:"))) {
+        error_setg(errp, "external HCI requires a bridge session or virtual H4");
         g_free(s);
         return NULL;
     }
@@ -283,10 +286,12 @@ Best1700HciRouter *best1700_hci_router_new(Object *owner, AddressSpace *cp,
         s, receive_ready, router_fail
     });
     miband_hci_bridge_set_strict_rx(s->bridge, true);
-    bool opened = miband_hci_bridge_open_proxy(s->bridge, config.path);
+    bool opened = config.kind == MIBAND_HCI_VIRTUAL ?
+        miband_hci_bridge_open_virtual(s->bridge, config.path) :
+        miband_hci_bridge_open_proxy(s->bridge, config.path);
     miband_hci_backend_clear(&config);
     if (!opened) {
-        error_setg(errp, "external HCI session handshake failed");
+        error_setg(errp, "HCI session initialization failed");
         miband_hci_bridge_free(s->bridge);
         g_free(s);
         return NULL;

@@ -9,6 +9,7 @@ typedef enum MiBandHciBackendKind {
     MIBAND_HCI_SERIAL,
     MIBAND_HCI_LINUX_RAW,
     MIBAND_HCI_PROXY,
+    MIBAND_HCI_VIRTUAL,
 } MiBandHciBackendKind;
 
 typedef struct MiBandHciBackendConfig {

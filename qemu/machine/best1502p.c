@@ -158,6 +158,7 @@ struct Best1502pMachineState {
     MemoryRegion bt_cmu;
     Best1502pMmio bt_rf_state;
     MemoryRegion bt_rf;
+    MemoryRegion bt_aux;
     MemoryRegion psram_ctrl;
     MemoryRegion mmio;
     MemoryRegion icache_mmio;
@@ -1699,6 +1700,13 @@ static void best1502p_init(MachineState *machine)
                 qdev_get_gpio_in(armv7m, 32 + ch));
             miband_bt_connect_rx_irq(&s->bt, ch,
                 qdev_get_gpio_in(armv7m, 34 + ch));
+        }
+        if (s->best1502x && g_str_has_prefix(s->bt_backend, "virtual-h4:")) {
+            /* O65 probes the auxiliary BT register bank during startup.
+             * Model register storage only. No physical RF calibration. */
+            memory_region_init_ram(&s->bt_aux, NULL, "best1502x.bt-aux",
+                                   0x1000, &error_fatal);
+            memory_region_add_subregion(sysmem, 0xd0340000, &s->bt_aux);
         }
         miband_bt_set_backend(&s->bt, s->bt_backend);
         s->bt_enabled = true;

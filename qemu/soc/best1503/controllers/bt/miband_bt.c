@@ -383,6 +383,7 @@ static bool miband_bt_promote_packet(MiBandBt *bt, unsigned channel)
     miband_bt_serial_promoted(bt, channel, head);
     bt->rx_queue_head[channel] = (head + 1) % MIBAND_BT_RX_QUEUE_LENGTH;
     bt->rx_queue_count[channel]--;
+    miband_hci_bridge_resume_virtual(bt->bridge);
     miband_bt_serial_kick(bt); /* Capacity became available; no polling BH. */
     return true;
 }
@@ -571,7 +572,9 @@ static void miband_bt_serial_read(void *opaque)
     uint8_t packet[MIBAND_BT_PACKET_MAX];
     unsigned size;
     if (!bt->serial_active || bt->serial_worker) return;
-    while ((size = miband_hci_bridge_next_packet(bt->bridge, packet))) {
+    while ((!miband_hci_bridge_is_virtual(bt->bridge) ||
+            bt->rx_queue_count[0] < MIBAND_BT_RX_QUEUE_LENGTH) &&
+           (size = miband_hci_bridge_next_packet(bt->bridge, packet))) {
         miband_bt_log_packet("controller->QEMU", 0, packet, size);
         if (miband_bt_consume_internal_event(bt, packet, size)) continue;
         miband_bt_flow_note(bt, packet, size);
@@ -949,7 +952,8 @@ void miband_bt_start_serial_worker(MiBandBt *bt, CPUState *cpu,
     MiBandSerialStats stats;
     char error[200];
     if (!bt->serial_active || bt->serial_worker ||
-        miband_hci_bridge_is_proxy(bt->bridge)) {
+        miband_hci_bridge_is_proxy(bt->bridge) ||
+        miband_hci_bridge_is_virtual(bt->bridge)) {
         return;
     }
     assert(cpu || qtest_enabled());
@@ -1222,7 +1226,8 @@ static bool miband_bt_forward_host(MiBandBt *bt, unsigned channel,
                                    unsigned size)
 {
     if (!bt->host_active || (miband_bt_is_vendor_command(opcode) &&
-                            !miband_hci_bridge_is_proxy(bt->bridge)) ||
+                            !miband_hci_bridge_is_proxy(bt->bridge) &&
+                            !miband_hci_bridge_is_virtual(bt->bridge)) ||
         (bt->serial_active && !bt->serial_dual_mode &&
          !miband_bt_serial_forwards_command(opcode))) {
         if (bt->serial_active && !bt->serial_dual_mode &&
@@ -2028,6 +2033,11 @@ void miband_bt_set_backend(MiBandBt *bt, const char *backend)
         break;
     case MIBAND_HCI_LINUX_RAW:
         opened = miband_hci_bridge_open_host(bt->bridge, config.device);
+        break;
+    case MIBAND_HCI_VIRTUAL:
+        opened = miband_hci_bridge_open_virtual(bt->bridge, config.path);
+        bt->serial_active = opened;
+        bt->synthetic_peer_passive = false;
         break;
     case MIBAND_HCI_PROXY:
         opened = miband_hci_bridge_open_proxy(bt->bridge, config.path);
