@@ -29,6 +29,7 @@
 #include "sysemu/sysemu.h"
 #include "sysemu/reset.h"
 #include "sysemu/runstate.h"
+#include "best1502x_media.h"
 #include "best1502p_nor.h"
 #include "best1502p_timer.h"
 #include "best1502p_ispi.h"
@@ -132,6 +133,7 @@ struct Best1502pMachineState {
     MemoryRegion flash;
     MemoryRegion flash_nc;
     MemoryRegion flash_c;
+    Best1502xMedia media;
     MemoryRegion ram;
     MemoryRegion ramx;
     MemoryRegion psram;
@@ -205,6 +207,7 @@ struct Best1502pMachineState {
     char *flash_state;
     char *firmware_profile;
     char *netdev;
+    char *media_chardev;
     bool diag_skip_binding, initialized;
     MiBandStore *store;
     MiBandFlash nand_ctrl[MIBAND_FLASH_COUNT];
@@ -576,6 +579,9 @@ static uint64_t best1502p_mmio_read(void *opaque, hwaddr offset,
     uint32_t value = index < ARRAY_SIZE(mmio->words) ? mmio->words[index] : 0;
     uint64_t gpio_value;
 
+    if (mmio->machine->media.ram && mmio->base + offset == 0x40000098 && size == 4) {
+        return mmio->machine->media.pending;
+    }
     if (mmio->machine->bt_enabled &&
         (miband_bt_mailbox_read(&mmio->machine->bt, mmio->base + offset,
                                size, &gpio_value) ||
@@ -632,6 +638,9 @@ static void best1502p_mmio_write(void *opaque, hwaddr offset,
     Best1502pMmio *mmio = opaque;
     uint32_t index = offset >> 2;
 
+    if (mmio->machine->media.ram && size == 4) {
+        best1502x_media_write(&mmio->machine->media, mmio->base + offset, value);
+    }
     if (mmio->machine->bt_enabled &&
         (miband_bt_mailbox_write(&mmio->machine->bt, mmio->base + offset,
                                 size, value) ||
@@ -1016,6 +1025,22 @@ static void best1502p_set_charger_state(Object *obj, Visitor *v,
 static char *best1502p_get_firmware(Object *obj, Error **errp)
 {
     return g_strdup(BEST1502P_MACHINE(obj)->firmware_profile);
+}
+
+static char *best1502p_get_media_chardev(Object *obj, Error **errp)
+{
+    return g_strdup(BEST1502P_MACHINE(obj)->media_chardev);
+}
+
+static void best1502p_set_media_chardev(Object *obj, const char *value, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "media-chardev is startup-only");
+        return;
+    }
+    g_free(s->media_chardev);
+    s->media_chardev = g_strdup(value);
 }
 
 static char *best1502p_get_netdev(Object *obj, Error **errp)
@@ -1528,6 +1553,16 @@ static void best1502p_init(MachineState *machine)
     /* The unified PMU handler uses external interrupt 42. Charger insertion
      * and removal are enabled/acknowledged through the ISPI register bus. */
     best1502p_ispi_connect_pmu_irq(&s->ispi_state, qdev_get_gpio_in(armv7m, 42));
+    if (s->media_chardev) {
+        Chardev *chr = qemu_chr_find(s->media_chardev);
+        if (!s->best1502x || !chr) {
+            error_report("media-chardev requires BEST1502X and a valid chardev");
+            exit(EXIT_FAILURE);
+        }
+        best1502x_media_init(&s->media, chr,
+                             memory_region_get_ram_ptr(&s->ram),
+                             qdev_get_gpio_in(armv7m, 36));
+    }
     best1502p_display_init(s, sysmem);
     best1502p_nand_init(s, sysmem);
     if (s->diag_skip_binding) {
@@ -1577,6 +1612,9 @@ static void best1502p_class_init(ObjectClass *oc, void *data)
                                    best1502p_set_skip_binding);
     object_class_property_add_str(oc, "resource-image", best1502p_get_resource,
                                   best1502p_set_resource);
+    object_class_property_add_str(oc, "media-chardev",
+                                  best1502p_get_media_chardev,
+                                  best1502p_set_media_chardev);
     object_class_property_add_str(oc, "netdev", best1502p_get_netdev,
                                   best1502p_set_netdev);
     object_class_property_add_str(oc, "flash-state", best1502p_get_flash_state,
