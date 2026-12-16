@@ -6,6 +6,7 @@
 #include "qemu/timer.h"
 #include "qemu/sockets.h"
 #include "miband_hci_bridge.h"
+#include "bes_btss_int.h"
 #include <errno.h>
 #include <fcntl.h>
 #ifndef _WIN32
@@ -39,6 +40,7 @@ struct miband_sockaddr_hci {
 #define MIBAND_BT_HOST_TX_QUEUE_LENGTH 32
 struct MiBandHciBridge {
     MiBandHciBridgeCallbacks callbacks;
+    BesBtssState *radio;
     int host_fd;
     bool host_active, serial_active, proxy_active, strict_rx;
     uint8_t serial_rx[8192];
@@ -91,6 +93,7 @@ MiBandHciBridge *miband_hci_bridge_new(MiBandHciBridgeCallbacks callbacks)
 void miband_hci_bridge_close(MiBandHciBridge *bridge)
 {
     if (!bridge) return;
+    g_clear_pointer(&bridge->radio, bes_radio_free);
     if (bridge->host_fd >= 0) {
         qemu_set_fd_handler(bridge->host_fd, NULL, NULL, NULL);
         close(bridge->host_fd);
@@ -116,6 +119,16 @@ void miband_hci_bridge_set_rate(MiBandHciBridge *bridge, unsigned rate)
 bool miband_hci_bridge_is_proxy(const MiBandHciBridge *bridge)
 {
     return bridge && bridge->proxy_active;
+}
+bool miband_hci_bridge_is_virtual(const MiBandHciBridge *bridge)
+{
+    return bridge && bridge->radio;
+}
+void miband_hci_bridge_resume_virtual(MiBandHciBridge *bridge)
+{
+    if (bridge && bridge->radio && bridge->radio->count) {
+        timer_mod(bridge->radio->delivery, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+    }
 }
 void miband_hci_bridge_set_strict_rx(MiBandHciBridge *bridge, bool strict)
 {
@@ -209,6 +222,9 @@ static bool miband_hci_bridge_flush(MiBandHciBridge *bridge)
 bool miband_hci_bridge_queue(MiBandHciBridge *bridge, const uint8_t *data,
                                  unsigned size)
 {
+    if (bridge->radio) {
+        return bes_radio_send(bridge->radio, data, size);
+    }
     if (!bridge->host_active || bridge->host_fd < 0 || !size || size > MIBAND_BT_PACKET_MAX ||
         bridge->host_tx_count >= MIBAND_BT_HOST_TX_QUEUE_LENGTH) {
         return false;
@@ -269,6 +285,14 @@ static bool bridge_hex_field(const char *value, size_t length)
         if (!g_ascii_isxdigit(value[i])) return false;
     }
     return true;
+}
+
+bool miband_hci_bridge_open_virtual(MiBandHciBridge *bridge, const char *addr)
+{
+    miband_hci_bridge_close(bridge);
+    bridge->radio = bes_radio_new(addr, bridge->callbacks);
+    bridge->host_active = bridge->radio != NULL;
+    return bridge->host_active;
 }
 
 bool miband_hci_bridge_open_proxy(MiBandHciBridge *bridge, const char *endpoint)
@@ -457,6 +481,9 @@ static unsigned bridge_packet_length(const uint8_t *data,
 
 unsigned miband_hci_bridge_next_packet(MiBandHciBridge *bridge, uint8_t *packet)
 {
+    if (bridge->radio) {
+        return bes_radio_recv(bridge->radio, packet);
+    }
     if (!bridge->host_active || bridge->host_fd < 0) return 0;
     if (!bridge->serial_active) {
 #ifdef __linux__

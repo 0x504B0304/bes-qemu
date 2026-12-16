@@ -70,6 +70,19 @@ class SpiTests(unittest.TestCase):
         self.assertEqual(machine.read32(SPI1 + 0x0C) & (TNF | RNE), TNF)
         self.assertEqual(machine.read32(SPI1 + 8), 0)
 
+    def test_motion_port_keeps_all_responses_to_a_32_frame_burst(self):
+        machine = self.machine(motion=True)
+        self.configure(machine, SPI0)
+        for value in range(32):
+            self.assertTrue(machine.read32(SPI0 + 0x0C) & TNF)
+            machine.write32(SPI0 + 8, value)
+        for _ in range(32):
+            machine.step(100_000)
+        for _ in range(32):
+            self.assertTrue(machine.read32(SPI0 + 0x0C) & RNE)
+            self.assertEqual(machine.read32(SPI0 + 8), 0xFF)
+        self.assertFalse(machine.read32(SPI0 + 0x0C) & RNE)
+
     def test_spi_muxes_drive_independent_transfer_clocks(self):
         machine = self.machine()
         # Current machine crystal is 24 MHz. 8 * CPSR=2 gives 667 ns at x1.

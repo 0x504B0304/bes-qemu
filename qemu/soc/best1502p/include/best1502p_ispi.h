@@ -38,11 +38,14 @@ typedef struct Best1502pIspi {
     uint8_t rtc_image_digest[32];
     QEMUTimer *rtc_checkpoint;
     Notifier rtc_exit;
+    uint16_t pmu_id;
 } Best1502pIspi;
 
 void best1502p_ispi_init(Best1502pIspi *ispi);
 void best1502p_ispi_connect_pmu_irq(Best1502pIspi *ispi, qemu_irq irq);
 void best1502p_ispi_charger_input(Best1502pIspi *ispi, bool connected);
+void best1502p_ispi_power_key(Best1502pIspi *ispi, bool down);
+void best1502p_ispi_power_key_reset(Best1502pIspi *ispi);
 void best1502p_ispi_charger_reset(Best1502pIspi *ispi);
 void best1502p_ispi_power_key(Best1502pIspi *ispi, bool down);
 void best1502p_ispi_power_key_reset(Best1502pIspi *ispi);

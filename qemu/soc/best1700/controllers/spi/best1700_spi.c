@@ -51,7 +51,8 @@ static void best1700_spi_schedule(Best1700Spi *s)
         /* Dequeue the transmitted word; an absent endpoint never echoes it
          * or infers a sensor identity from its contents. */
         s->active_tx = s->tx[s->tx_head];
-        s->tx_head = (s->tx_head + 1) % BEST1700_SPI_MODEL_FIFO_DEPTH;
+        s->active_select = (s->cr1 >> 7) & 0xf;
+        s->tx_head = (s->tx_head + 1) % s->fifo_depth;
         s->tx_count--;
         s->active_bits = best1700_spi_bits(s);
         s->active_divider = s->prescale * (((s->cr0 >> 8) & 0xff) + 1);
@@ -72,14 +73,17 @@ static void best1700_spi_complete(void *opaque)
     if (!s->active || !(s->cr1 & SPI_ENABLE) || !s->input_hz) {
         return;
     }
-    if (s->rx_count < BEST1700_SPI_MODEL_FIFO_DEPTH) {
+    if (s->rx_count < s->fifo_depth) {
         unsigned tail = (s->rx_head + s->rx_count) %
-                        BEST1700_SPI_MODEL_FIFO_DEPTH;
-
+                        s->fifo_depth;
         uint32_t mask = best1700_spi_frame_mask(s->active_bits);
         uint32_t rx = mask;
 
-        if (s->bus && s->cs_active && ssi_get_cs(s->bus, s->cs_index)) {
+        if (s->transfer) {
+            /* A machine-wired endpoint owns this controller's data path. */
+            rx = s->transfer(s->endpoint, s->active_tx, s->active_bits,
+                             s->active_select) & mask;
+        } else if (s->bus && s->cs_active && ssi_get_cs(s->bus, s->cs_index)) {
             rx = ssi_transfer(s->bus, s->active_tx & mask) & mask;
         }
         if (s->trace_events++ < 4096) {
@@ -149,13 +153,13 @@ static MemTxResult best1700_spi_read(void *opaque, hwaddr offset,
     case 0x08:
         if (s->rx_count) {
             *value = s->rx[s->rx_head];
-            s->rx_head = (s->rx_head + 1) % BEST1700_SPI_MODEL_FIFO_DEPTH;
+            s->rx_head = (s->rx_head + 1) % s->fifo_depth;
             s->rx_count--;
         }
         break;
     case 0x0c:
         /* Only status bits established for this controller are exposed. */
-        *value = (s->tx_count < BEST1700_SPI_MODEL_FIFO_DEPTH ?
+        *value = (s->tx_count < s->fifo_depth ?
                   SPI_TX_NOT_FULL : 0) |
                  (s->rx_count ? SPI_RX_NOT_EMPTY : 0) |
                  (s->active && (s->cr1 & SPI_ENABLE) ? SPI_BUSY : 0);
@@ -197,11 +201,11 @@ static MemTxResult best1700_spi_write(void *opaque, hwaddr offset,
     case 0x08: {
         unsigned tail;
 
-        if (s->tx_count == BEST1700_SPI_MODEL_FIFO_DEPTH ||
+        if (s->tx_count == s->fifo_depth ||
             best1700_spi_bits(s) < 4) {
             return best1700_spi_unsupported(s, offset, true, value);
         }
-        tail = (s->tx_head + s->tx_count) % BEST1700_SPI_MODEL_FIFO_DEPTH;
+        tail = (s->tx_head + s->tx_count) % s->fifo_depth;
         s->tx[tail] = value & best1700_spi_frame_mask(best1700_spi_bits(s));
         s->tx_count++;
         break;
@@ -258,6 +262,7 @@ static const MemoryRegionOps best1700_spi_ops = {
 void best1700_spi_init(Best1700Spi *s, Object *owner, const char *name,
                        uint32_t input_hz)
 {
+    s->fifo_depth = BEST1700_SPI_MODEL_FIFO_DEPTH;
     s->input_hz = input_hz;
     s->name = g_strdup(name);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, best1700_spi_complete, s);

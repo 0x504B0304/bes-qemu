@@ -59,11 +59,43 @@ typedef struct MiBandIspi {
     unsigned trace_events;
 } MiBandIspi;
 
+typedef enum MiBandImuModel {
+    MIBAND_IMU_BMI270,
+    MIBAND_IMU_BMI220,
+    MIBAND_IMU_LSM6DSO,
+} MiBandImuModel;
+
+typedef struct MiBandImu {
+    uint8_t registers[128];
+    uint8_t sample[12];
+    uint8_t features[8][16];
+    uint8_t fifo[2048];
+    unsigned fifo_head, fifo_used;
+    unsigned fifo_read_offset, fifo_tail_offset;
+    bool fifo_time_pending;
+    MiBandImuModel model;
+    int64_t next_sample_ns[2];
+    uint8_t int_status;
+    uint16_t fifo_length_latch;
+    uint32_t sensor_time_latch;
+    QEMUTimer *timer;
+    void (*signal_irq)(void *opaque);
+    void *irq_opaque;
+    int32_t motion[6]; /* mg and millidegrees/s, in guest board axes */
+    uint8_t available;
+    uint8_t address;
+    unsigned frame;
+    bool attached;
+    bool selected;
+    bool reading;
+} MiBandImu;
+
 typedef struct MiBandSpi {
     hwaddr base;
     unsigned index;
     uint32_t cr0, cr1;
     uint32_t rx_data;
+    unsigned trace_frames;
     bool rx_ready;
     bool cs_active;
     unsigned cs_index;
@@ -71,6 +103,9 @@ typedef struct MiBandSpi {
     uint32_t (*software_cs_transfer)(void *opaque, uint32_t value);
     void *software_cs_opaque;
     unsigned trace_events;
+    /* Machine-wired SPI IMU (imu-cs-gpio); takes the data path before the
+     * SSI bus when attached and selected. */
+    MiBandImu imu;
 } MiBandSpi;
 
 typedef struct MiBandMemsc {
@@ -169,6 +204,8 @@ typedef struct MiBandGpio {
     unsigned edges;
     unsigned acks;
     unsigned enable_traces;
+    unsigned output_trace_events;
+    unsigned config_trace_events;
 } MiBandGpio;
 
 #define TYPE_MIBAND_GPIO_PORT "best1503-gpio-port"
@@ -227,6 +264,18 @@ bool miband_ispi_write(MiBandIspi *ispi, hwaddr address, unsigned size,
 void miband_spi_init(MiBandSpi spi[2]);
 void miband_spi_expose_bus(MiBandSpi *spi, DeviceState *owner, unsigned index);
 void miband_spi_reset(MiBandSpi *spi);
+void miband_imu_init(MiBandImu *imu, MiBandImuModel model,
+                     void (*signal_irq)(void *),
+                        void *opaque);
+void miband_imu_set_motion(MiBandImu *imu, uint8_t available,
+                              const int32_t motion[6]);
+void miband_imu_reset(MiBandImu *imu);
+void miband_imu_select(void *opaque, bool driven, bool high);
+uint8_t miband_imu_transfer(MiBandImu *imu, uint8_t value);
+bool miband_motion_parse(const char *value, uint8_t *available,
+                         int32_t motion[6], Error **errp);
+void miband_imu_set_motion_string(MiBandImu *imu, const char *value, Error **errp);
+
 bool miband_spi_read(MiBandSpi spi[2], hwaddr address, unsigned size,
                      uint64_t *result);
 bool miband_spi_write(MiBandSpi spi[2], hwaddr address, unsigned size,

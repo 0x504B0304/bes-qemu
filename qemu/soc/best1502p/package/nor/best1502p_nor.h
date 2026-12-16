@@ -12,6 +12,7 @@ typedef struct Best1502pNor {
     uint8_t jedec_id[3];
     uint8_t status;
     bool write_enable;
+    bool single_die;
     unsigned sector_size;
     void *write_opaque;
     void (*changed)(void *opaque, uint32_t address, unsigned size);

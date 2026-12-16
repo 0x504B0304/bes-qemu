@@ -29,6 +29,7 @@
 #include "sysemu/sysemu.h"
 #include "sysemu/reset.h"
 #include "sysemu/runstate.h"
+#include "best1502x_media.h"
 #include "sysemu/runstate-action.h"
 #include "best1502p_nor.h"
 #include "best1502p_timer.h"
@@ -39,6 +40,7 @@
 #include "best1502p_aon_reset.h"
 #include "best1700_hifi4_endpoint.h"
 #include "best1502p_lpu.h"
+#include "miband_keyboard.h"
 #include "miband_gpu.h"
 #include "miband_lcdc.h"
 #include "miband_panel_device.h"
@@ -89,6 +91,7 @@
 #define BEST1502P_UART1_BASE     0x4000c000u
 #define BEST1502P_UART2_BASE     0x4000d000u
 #define BEST1502P_TIMER1_BASE    0x40084000u
+#define BEST1502X_TIMER2_BASE    0x40002000u
 #define BEST1502P_TIMER0_BASE    0x40003000u
 #define BEST1502P_TIMER1_SIZE    0x00000100u
 #define BEST1502P_POWER_KEY_LEVEL 0x40086040u
@@ -102,6 +105,9 @@
 #define BEST1502P_AON_WDT_BASE   0x40082000u
 #define BEST1502P_AON_WDT_SIZE   0x00001000u
 #define BEST1502P_CMU_MEMSC_BASE 0x400000c0u
+/* Private emulator ABI next to the synthetic network device. */
+#define BEST1502P_MOTION_BASE    0x4ff01000u
+#define BEST1502P_MOTION_ABI     0x4d424d31u
 
 typedef struct Best1502pMachineState Best1502pMachineState;
 
@@ -115,6 +121,7 @@ typedef struct Best1502pMmio {
 typedef struct Best1502pUartIrq {
     PL011State *uart;
     qemu_irq nvic;
+    bool console_rx_wake;
 } Best1502pUartIrq;
 
 static void best1502p_uart_irq(void *opaque, int number, int level)
@@ -127,6 +134,13 @@ static void best1502p_uart_irq(void *opaque, int number, int level)
      * clears the latch unconditionally; qualify this behavior only here. */
     if (uart->read_count >= uart->read_trigger) {
         uart->int_level |= 1u << 4;
+        /* O65 leaves the console in overrun-only mode after its boot log.
+         * A bare PL011 has no BES wake source to resume the NSH reader.
+         * Restore RX on input only for the virtual controller's console. */
+        if (route->console_rx_wake && uart->int_enabled == (1u << 9) &&
+            (uart->cr & 0x201) == 0x201 && !(uart->dmacr & 1)) {
+            uart->int_enabled |= 1u << 4;
+        }
     }
     qemu_set_irq(route->nvic, (uart->int_level & uart->int_enabled) != 0);
 }
@@ -141,6 +155,7 @@ struct Best1502pMachineState {
     MemoryRegion flash;
     MemoryRegion flash_nc;
     MemoryRegion flash_c;
+    Best1502xMedia media;
     MemoryRegion ram;
     MemoryRegion sens_ram;          /* sensor-hub RAM seen by the AP */
     MemoryRegion ramx;
@@ -166,6 +181,7 @@ struct Best1502pMachineState {
     MemoryRegion bt_cmu;
     Best1502pMmio bt_rf_state;
     MemoryRegion bt_rf;
+    MemoryRegion bt_aux;
     MemoryRegion psram_ctrl;
     MemoryRegion mmio;
     MemoryRegion icache_mmio;
@@ -190,6 +206,8 @@ struct Best1502pMachineState {
     Best1502pTimer timer1_state;
     MemoryRegion timer1;
     Best1502pTimer timer0_state;
+    MemoryRegion timer2;
+    Best1502pTimer timer2_state;
     MemoryRegion timer0;
     Best1502pIspi ispi_state;
     Best1502pLpu lpu;
@@ -223,6 +241,8 @@ struct Best1502pMachineState {
     Best1700DsiState dsi;
     MemoryRegion gpu_region, lcdc_region;
     char *resource_image;
+    bool best1502x;
+    bool yaffs_inband;
     char *sensor_image;             /* sensor-hub NOR contents (REDMI Watch 7) */
     uint8_t *sensor_flash;
     Best1502pNor sensor_nor_state;
@@ -233,6 +253,12 @@ struct Best1502pMachineState {
     char *p65_media_chardev;
     Best1700Hifi4Endpoint *p65_media;
     char *netdev;
+    char *media_chardev;
+    MemoryRegion motion_mmio;
+    bool motion_mailbox;
+    uint32_t motion_sequence;
+    uint8_t motion_available;
+    int32_t motion_axes[6];
     bool diag_skip_binding, initialized;
     MiBandStore *store;
     Notifier storage_shutdown, storage_exit;
@@ -250,6 +276,14 @@ struct Best1502pMachineState {
     bool charger_model;
     uint32_t charger_i2c_bus, charger_probe_revision;
     uint32_t charger_device_id;
+    bool o65_virtual_gauge;
+    bool o65_crown;
+    struct {
+        bool down, selected, data, output;
+        uint8_t bits, shift, command, regs[128], head, count;
+        int8_t queue[32];
+        QEMUTimer *timer;
+    } o65_ots;
     MiBandZinitix touch;
     MiBandTouchInput touch_input;
     uint32_t touch_chip_id, touch_i2c_bus, touch_address, touch_irq_pin;
@@ -258,6 +292,136 @@ struct Best1502pMachineState {
 
 #define TYPE_BEST1502P_MACHINE MACHINE_TYPE_NAME("miband-best1502p")
 OBJECT_DECLARE_SIMPLE_TYPE(Best1502pMachineState, BEST1502P_MACHINE)
+
+/* O65 bit-bangs a three-wire optical sensor on GPIO72..74, MSB first.
+ * A falling chip select starts a command, switching SDIO to input starts
+ * a read. The driver consumes Y low then Y high before rearming IRQ45. */
+#define O65_SDIO 72
+#define O65_MOTION 45
+#define O65_KEY_LEVEL 0x40086040u
+
+static void o65_button(DeviceState *dev, bool down)
+{
+    Best1502pMachineState *s = container_of(SYS_BUS_DEVICE(dev), Best1502pMachineState, armv7m.parent_obj);
+    if (s->o65_ots.down != down) {
+        s->o65_ots.down = down;
+        best1502p_ispi_power_key(&s->ispi_state, down);
+    }
+}
+
+static void o65_motion(void *opaque)
+{
+    Best1502pMachineState *s = opaque;
+    if (s->o65_ots.count) {
+        miband_gpio_set_input(&s->gpio, O65_MOTION, false);
+        miband_gpio_raise_edge(&s->gpio, O65_MOTION);
+    }
+}
+
+static void o65_select(void *opaque, bool output, bool high)
+{
+    Best1502pMachineState *s = opaque;
+    s->o65_ots.selected = output && !high;
+    s->o65_ots.bits = 0;
+    s->o65_ots.shift = 0;
+}
+
+static void o65_data(void *opaque, bool output, bool high)
+{
+    Best1502pMachineState *s = opaque;
+    s->o65_ots.data = high;
+    s->o65_ots.output = output;
+}
+
+static uint8_t o65_read(Best1502pMachineState *s, uint8_t reg)
+{
+    int16_t dy = s->o65_ots.count ? s->o65_ots.queue[s->o65_ots.head] * 128 : 0;
+    switch (reg) {
+    case 0: return 0x35;
+    case 2: return s->o65_ots.count ? 0x80 : 0;
+    case 6: case 8: return 0;
+    case 7: return dy & 0xff;
+    case 9:
+        if (s->o65_ots.count) {
+            s->o65_ots.head = (s->o65_ots.head + 1) % ARRAY_SIZE(s->o65_ots.queue);
+            s->o65_ots.count--;
+            miband_gpio_set_input(&s->gpio, O65_MOTION, true);
+            if (s->o65_ots.count) {
+                timer_mod(s->o65_ots.timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 30);
+            }
+        }
+        return (uint16_t)dy >> 8;
+    default: return s->o65_ots.regs[reg];
+    }
+}
+
+static void o65_clock(void *opaque, bool output, bool high)
+{
+    Best1502pMachineState *s = opaque;
+    if (!s->o65_ots.selected || !output || !high || s->o65_ots.bits >= 16) {
+        return;
+    }
+    if (s->o65_ots.output) {
+        s->o65_ots.shift = (s->o65_ots.shift << 1) | s->o65_ots.data;
+        if (s->o65_ots.bits == 7) {
+            s->o65_ots.command = s->o65_ots.shift;
+        } else if (s->o65_ots.bits == 15 && (s->o65_ots.command & 0x80)) {
+            s->o65_ots.regs[s->o65_ots.command & 0x7f] = s->o65_ots.shift;
+        }
+    } else if (s->o65_ots.bits >= 8) {
+        if (s->o65_ots.bits == 8) {
+            s->o65_ots.shift = o65_read(s, s->o65_ots.command & 0x7f);
+        }
+        miband_gpio_set_input(&s->gpio, O65_SDIO, s->o65_ots.shift & 0x80);
+        s->o65_ots.shift <<= 1;
+    }
+    s->o65_ots.bits++;
+}
+
+static void o65_pending(Object *obj, Visitor *v, const char *name,
+                        void *opaque, Error **errp)
+{
+    uint32_t pending = BEST1502P_MACHINE(obj)->o65_ots.count;
+    visit_type_uint32(v, name, &pending, errp);
+}
+
+static void o65_steps(Object *obj, Visitor *v, const char *name,
+                      void *opaque, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    int32_t steps;
+    if (!visit_type_int32(v, name, &steps, errp)) {
+        return;
+    }
+    if (steps < -8 || !steps || steps > 8) {
+        error_setg(errp, "invalid crown step count");
+        return;
+    }
+    if (s->o65_ots.count + abs(steps) > ARRAY_SIZE(s->o65_ots.queue)) {
+        error_setg(errp, "optical crown queue is full");
+        return;
+    }
+    bool start = !s->o65_ots.count;
+    for (int i = 0; i < abs(steps); i++) {
+        unsigned tail = (s->o65_ots.head + s->o65_ots.count++) % ARRAY_SIZE(s->o65_ots.queue);
+        s->o65_ots.queue[tail] = steps < 0 ? -1 : 1;
+    }
+    if (start) {
+        o65_motion(s);
+    }
+}
+
+static void o65_reset(void *opaque)
+{
+    Best1502pMachineState *s = opaque;
+    QEMUTimer *timer = s->o65_ots.timer;
+    timer_del(timer);
+    memset(&s->o65_ots, 0, sizeof(s->o65_ots));
+    s->o65_ots.timer = timer;
+    best1502p_ispi_power_key_reset(&s->ispi_state);
+    miband_gpio_set_input(&s->gpio, O65_MOTION, true);
+}
+
 
 /* Opt-in diagnostic wiring of the qualified VG-Lite 0x265/LCDC apertures.
  * Board dimensions come from launch configuration. Only guest-rendered
@@ -588,9 +752,10 @@ static void best1502p_nand_init(Best1502pMachineState *s, MemoryRegion *sysmem)
     }
     size_t length = g_mapped_file_get_length(s->resource_map);
     const uint8_t *image = (const uint8_t *)g_mapped_file_get_contents(s->resource_map);
-    if (length < 16 || memcmp(image, "-rom1fs-", 8) ||
+    if (length < 16 || (s->yaffs_inband ? length % s->nand_page_size != 0 :
+                        memcmp(image, "-rom1fs-", 8) != 0) ||
         length > (uint64_t)s->nand_page_size * s->nand_page_count) {
-        error_report("resource-image must be an in-band ROMFS fitting the NAND");
+        error_report("resource-image must match the configured filesystem and fit the NAND");
         exit(1);
     }
     MiBandNandGeometry geometry = {
@@ -810,9 +975,14 @@ static void best1502p_display_init(Best1502pMachineState *s, MemoryRegion *sysme
                     memory_region_get_ram_ptr(&s->psram), BEST1502P_PSRAM_SIZE,
                     memory_region_get_ram_ptr(&s->ram), BEST1502P_RAM_SIZE,
                     false, true);
-    /* BEST1502P SDK gcFEATURE_VG_MATH_PRECISION_FIX; also observed in
-     * native AP texture matrices (identity step=1 rather than 1/width). */
-    s->gpu.texture_texel_coordinates = true;
+    if (s->best1502x) {
+        miband_gpu_set_bus(&s->gpu, 0x40220000, 0x265, 0x2000, 0x413, 1,
+                           NULL, NULL);
+    }
+    /* BEST1502P uses texels (gcFEATURE_VG_MATH_PRECISION_FIX). The X AP
+     * submits normalized UVs, e.g. steps of 1/208 and 1/196 for a padded
+     * 208 x 196 INDEX8 texture. */
+    s->gpu.texture_texel_coordinates = !s->best1502x;
     miband_gpu_connect_irq(&s->gpu, qdev_get_gpio_in(DEVICE(&s->armv7m), 70));
     miband_gpu_connect_lcdc(&s->gpu, &s->lcdc, false);
     memory_region_init_io(&s->gpu_region, OBJECT(s), &best1502p_gpu_ops,
@@ -897,6 +1067,9 @@ static uint64_t best1502p_mmio_read(void *opaque, hwaddr offset,
     uint32_t value = index < ARRAY_SIZE(mmio->words) ? mmio->words[index] : 0;
     uint64_t gpio_value;
 
+    if (mmio->machine->media.ram && mmio->base + offset == 0x40000098 && size == 4) {
+        return mmio->machine->media.pending;
+    }
     if (mmio->machine->bt_enabled &&
         (miband_bt_mailbox_read(&mmio->machine->bt, mmio->base + offset,
                                size, &gpio_value) ||
@@ -934,9 +1107,18 @@ static uint64_t best1502p_mmio_read(void *opaque, hwaddr offset,
         mmio->base + offset < 0x40501000 &&
         miband_flash_read(mmio->machine->nand_ctrl, mmio->base + offset,
                           mmio->base + offset == 0x40500010 ? 4 : size, &gpio_value)) {
+        /* The X variant extracts TX free slots from STATUS[12:8]. */
+        if (mmio->machine->best1502x && mmio->base + offset == 0x4050000c) {
+            return (gpio_value & 0xff) | ((gpio_value >> 1) & 0x1f00);
+        }
         return gpio_value;
     }
 
+    if (mmio->machine->o65_crown && size == 4 &&
+        mmio->base + offset == O65_KEY_LEVEL) {
+        return (value & ~(1u << 31)) |
+               (mmio->machine->o65_ots.down ? 1u << 31 : 0);
+    }
     if (mmio->machine->q65_buttons && size == 4 &&
         mmio->base + offset == BEST1502P_POWER_KEY_LEVEL) {
         return (value & ~(1u << 31)) |
@@ -971,6 +1153,9 @@ static void best1502p_mmio_write(void *opaque, hwaddr offset,
     Best1502pMmio *mmio = opaque;
     uint32_t index = offset >> 2;
 
+    if (mmio->machine->media.ram && size == 4) {
+        best1502x_media_write(&mmio->machine->media, mmio->base + offset, value);
+    }
     if (mmio->machine->bt_enabled &&
         (miband_bt_mailbox_write(&mmio->machine->bt, mmio->base + offset,
                                 size, value) ||
@@ -1337,7 +1522,7 @@ static void best1502p_get_charger_state(Object *obj, Visitor *v,
     Best1502pMachineState *s = BEST1502P_MACHINE(obj);
     int64_t level = s->charger.level;
     bool charging = s->charger.charging;
-    bool level_adjustable = false;
+    bool level_adjustable = s->best1502x && s->o65_virtual_gauge;
 
     if (!s->initialized || !s->charger_model) {
         error_setg(errp, "charger model is unavailable");
@@ -1381,7 +1566,8 @@ static void best1502p_set_charger_state(Object *obj, Visitor *v,
         error_setg(errp, "charger level must be an integer between 0 and 100");
         return;
     }
-    if (level != s->charger.level) {
+    if (level != s->charger.level &&
+        !(s->best1502x && s->o65_virtual_gauge)) {
         error_setg(errp, "battery percentage is unavailable: the guest fuel gauge is not connected to a modeled ADC source");
         return;
     }
@@ -1391,6 +1577,22 @@ static void best1502p_set_charger_state(Object *obj, Visitor *v,
 static char *best1502p_get_firmware(Object *obj, Error **errp)
 {
     return g_strdup(BEST1502P_MACHINE(obj)->firmware_profile);
+}
+
+static char *best1502p_get_media_chardev(Object *obj, Error **errp)
+{
+    return g_strdup(BEST1502P_MACHINE(obj)->media_chardev);
+}
+
+static void best1502p_set_media_chardev(Object *obj, const char *value, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "media-chardev is startup-only");
+        return;
+    }
+    g_free(s->media_chardev);
+    s->media_chardev = g_strdup(value);
 }
 
 static char *best1502p_get_netdev(Object *obj, Error **errp)
@@ -1561,6 +1763,36 @@ static void best1502p_set_firmware(Object *obj, const char *value, Error **errp)
     s->firmware_profile = g_strdup(value);
 }
 
+static bool best1502p_get_best1502x(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->best1502x;
+}
+
+static void best1502p_set_best1502x(Object *obj, bool enabled, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "best1502x is startup-only");
+        return;
+    }
+    s->best1502x = enabled;
+}
+
+static bool best1502p_get_yaffs_inband(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->yaffs_inband;
+}
+
+static void best1502p_set_yaffs_inband(Object *obj, bool enabled, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "yaffs-inband is startup-only");
+        return;
+    }
+    s->yaffs_inband = enabled;
+}
+
 static bool best1502p_get_panel_sleeping(Object *obj, Error **errp)
 {
     Best1502pMachineState *s = BEST1502P_MACHINE(obj);
@@ -1584,6 +1816,37 @@ static void best1502p_set_skip_binding(Object *obj, bool value, Error **errp)
         error_setg(errp, "diag-skip-binding is startup-only"); return;
     }
     s->diag_skip_binding = value;
+}
+
+/* Studio feeds the selected capacity through O65's soft gauge callback. */
+static bool best1502p_get_virtual_gauge(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->o65_virtual_gauge;
+}
+
+static void best1502p_set_virtual_gauge(Object *obj, bool value, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "o65-virtual-gauge is startup-only");
+        return;
+    }
+    s->o65_virtual_gauge = value;
+}
+
+static bool best1502p_get_crown(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->o65_crown;
+}
+
+static void best1502p_set_crown(Object *obj, bool value, Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    if (s->initialized) {
+        error_setg(errp, "o65-crown is startup-only");
+        return;
+    }
+    s->o65_crown = value;
 }
 
 static bool best1502p_get_charger_model(Object *obj, Error **errp)
@@ -1612,12 +1875,12 @@ static char *best1502p_get_media_status(Object *obj, Error **errp)
     return best1700_hifi4_status_json(BEST1502P_MACHINE(obj)->p65_media);
 }
 
-static char *best1502p_get_media_chardev(Object *obj, Error **errp)
+static char *best1502p_get_p65_media_chardev(Object *obj, Error **errp)
 {
     return g_strdup(BEST1502P_MACHINE(obj)->p65_media_chardev);
 }
 
-static void best1502p_set_media_chardev(Object *obj, const char *value,
+static void best1502p_set_p65_media_chardev(Object *obj, const char *value,
                                       Error **errp)
 {
     Best1502pMachineState *s = BEST1502P_MACHINE(obj);
@@ -1627,6 +1890,83 @@ static void best1502p_set_media_chardev(Object *obj, const char *value,
     }
     g_free(s->p65_media_chardev);
     s->p65_media_chardev = g_strdup(value);
+}
+
+static bool best1502p_get_motion_mailbox(Object *obj, Error **errp)
+{
+    return BEST1502P_MACHINE(obj)->motion_mailbox;
+}
+
+static void best1502p_set_motion_mailbox(Object *obj, bool enabled,
+                                        Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+
+    if (s->initialized) {
+        error_setg(errp, "motion-mailbox is startup-only");
+        return;
+    }
+    s->motion_mailbox = enabled;
+}
+
+static void best1502p_set_imu_motion(Object *obj, const char *value,
+                                     Error **errp)
+{
+    Best1502pMachineState *s = BEST1502P_MACHINE(obj);
+    int32_t axes[6];
+    uint8_t available;
+
+    if (!s->motion_mailbox) {
+        error_setg(errp, "Motion mailbox is disabled");
+        return;
+    }
+    if (miband_motion_parse(value, &available, axes, errp)) {
+        s->motion_available = available;
+        memcpy(s->motion_axes, axes, sizeof(axes));
+        s->motion_sequence++;
+    }
+}
+
+static uint64_t best1502p_motion_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Best1502pMachineState *s = opaque;
+
+    switch (addr) {
+    case 0x00:
+        return BEST1502P_MOTION_ABI;
+    case 0x04:
+        return s->motion_sequence;
+    case 0x08:
+        return s->motion_available;
+    default:
+        if (addr >= 0x0c && addr < 0x0c + sizeof(s->motion_axes)) {
+            return (uint32_t)s->motion_axes[(addr - 0x0c) / 4];
+        }
+        return 0;
+    }
+}
+
+static void best1502p_motion_write(void *opaque, hwaddr addr,
+                                    uint64_t value, unsigned size)
+{
+    /* Input is driven by the host, and the guest cannot change the frame. */
+}
+
+static const MemoryRegionOps best1502p_motion_ops = {
+    .read = best1502p_motion_read,
+    .write = best1502p_motion_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void best1502p_motion_reset(void *opaque)
+{
+    Best1502pMachineState *s = opaque;
+
+    s->motion_available = 0;
+    memset(s->motion_axes, 0, sizeof(s->motion_axes));
+    s->motion_sequence++;
 }
 
 static void best1502p_init(MachineState *machine)
@@ -1796,6 +2136,10 @@ static void best1502p_init(MachineState *machine)
         error_report("bt-fc32-status-only must be 0 or 1");
         exit(EXIT_FAILURE);
     }
+    if (s->o65_crown && (s->p65_spi_crown || s->q65_buttons)) {
+        error_report("o65-crown conflicts with other crown controllers");
+        exit(1);
+    }
     if (s->p65_spi_crown > 1 || (s->p65_spi_crown && s->q65_buttons)) {
         error_report("p65-spi-crown must be 0 or 1 and is exclusive with q65-buttons");
         exit(EXIT_FAILURE);
@@ -1825,6 +2169,10 @@ static void best1502p_init(MachineState *machine)
                                         &s->timer0, 2);
 
     best1502p_ispi_init(&s->ispi_state);
+    if (s->best1502x) {
+        /* BEST1502X reads CS3 register 0 and compares bits 15:4 to 0x152. */
+        s->ispi_state.pmu_id = 0x1520;
+    }
     best1502p_lpu_init(&s->lpu, sysmem);
     for (unsigned ch = 0; ch < 8; ch++) {
         if (s->gpadc_input[ch] > UINT16_MAX && s->gpadc_input[ch] != UINT32_MAX) {
@@ -1852,6 +2200,11 @@ static void best1502p_init(MachineState *machine)
     s->nor_state.jedec_id[0] = s->nor_jedec_id >> 16;
     s->nor_state.jedec_id[1] = s->nor_jedec_id >> 8;
     s->nor_state.jedec_id[2] = s->nor_jedec_id;
+    if (s->best1502x) {
+        /* Single 8 MiB die, JEDEC C8 60 17, three-byte RDID. */
+        s->nor_state.single_die = true;
+        s->nor_state.jedec_id[2] = 0x17;
+    }
     best1502p_spi_set_nor(&s->spi0_state, &s->nor_state);
     if (s->nor_jedec_id == 0xc86017) {
         /* Q65 programs the two dies as a single 512-byte logical page. */
@@ -1901,16 +2254,20 @@ static void best1502p_init(MachineState *machine)
     /* SDK cache control windows are outside the peripheral aperture.  Map
      * them as observable register banks so cache setup can proceed without a
      * bus fault; detailed cache semantics remain a separate SoC task. */
+    /* BEST1502X boot code accesses two separate cache register banks. */
+    uint32_t icache = s->best1502x ? 0x07ffa000u : BEST1502P_ICACHE_BASE;
+    uint32_t dcache = s->best1502x ? 0x07ffc000u : BEST1502P_DCACHE_BASE;
+    uint32_t cache_size = s->best1502x ? 0x1000 : BEST1502P_CACHE_SIZE;
     s->icache_state = (Best1502pMmio) { .machine = s,
-                                        .base = BEST1502P_ICACHE_BASE };
+                                        .base = icache };
     memory_region_init_io(&s->icache_mmio, NULL, &best1502p_mmio_ops,
-                          &s->icache_state, "best1502p.icache", BEST1502P_CACHE_SIZE);
-    memory_region_add_subregion(sysmem, BEST1502P_ICACHE_BASE, &s->icache_mmio);
+                          &s->icache_state, "best1502p.icache", cache_size);
+    memory_region_add_subregion(sysmem, icache, &s->icache_mmio);
     s->dcache_state = (Best1502pMmio) { .machine = s,
-                                        .base = BEST1502P_DCACHE_BASE };
+                                        .base = dcache };
     memory_region_init_io(&s->dcache_mmio, NULL, &best1502p_mmio_ops,
-                          &s->dcache_state, "best1502p.dcache", BEST1502P_CACHE_SIZE);
-    memory_region_add_subregion(sysmem, BEST1502P_DCACHE_BASE, &s->dcache_mmio);
+                          &s->dcache_state, "best1502p.dcache", cache_size);
+    memory_region_add_subregion(sysmem, dcache, &s->dcache_mmio);
 
     s->sysclk = clock_new(OBJECT(machine), "SYSCLK");
     clock_set_hz(s->sysclk, 100000000);
@@ -1977,7 +2334,31 @@ static void best1502p_init(MachineState *machine)
                                            &error_fatal);
         qemu_register_reset(best1502p_media_reset, s);
     }
+    if (s->o65_crown) {
+        if (!s->best1502x) {
+            error_report("o65-crown requires BEST1502X");
+            exit(1);
+        }
+        miband_keyboard_register(armv7m, Q_KEY_CODE_HOME, o65_button, &error_fatal);
+        miband_gpio_connect_output(&s->gpio, O65_SDIO, o65_data, s);
+        miband_gpio_connect_output(&s->gpio, O65_SDIO + 1, o65_clock, s);
+        miband_gpio_connect_output(&s->gpio, O65_SDIO + 2, o65_select, s);
+        s->o65_ots.timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, o65_motion, s);
+        object_property_add(OBJECT(s), "crown-pending", "uint32", o65_pending, NULL, NULL, NULL);
+        object_property_add(OBJECT(s), "crown-steps", "int32", NULL, o65_steps, NULL, NULL);
+        qemu_register_reset(o65_reset, s);
+        o65_reset(s);
+    }
+    bool o65_virtual = s->best1502x && s->bt_backend &&
+                       g_str_has_prefix(s->bt_backend, "virtual-h4:");
     if (s->bt_backend) {
+        if (o65_virtual) {
+            /* O65 probes the auxiliary BT register bank during startup.
+             * Model register storage only. No physical RF calibration. */
+            memory_region_init_ram(&s->bt_aux, NULL, "best1502x.bt-aux",
+                                   0x1000, &error_fatal);
+            memory_region_add_subregion(sysmem, 0xd0340000, &s->bt_aux);
+        }
         best1502p_bt_init(s, s->bt_backend);
         s->bt_enabled = true;
         s->bt_exit.notify = best1502p_bt_exit;
@@ -1999,14 +2380,30 @@ static void best1502p_init(MachineState *machine)
     }
     /* reference UART table: UART1 0x4000c000 -> IRQ18, UART2 0x4000d000
      * -> IRQ26. Route PL011 RX/TX/error status through the AP NVIC. */
-    s->uart_irq[0] = (Best1502pUartIrq) { &s->uart1, qdev_get_gpio_in(armv7m, 18) };
-    s->uart_irq[1] = (Best1502pUartIrq) { &s->uart2, qdev_get_gpio_in(armv7m, 26) };
+    s->uart_irq[0] = (Best1502pUartIrq) {
+        .uart = &s->uart1, .nvic = qdev_get_gpio_in(armv7m, 18),
+        .console_rx_wake = o65_virtual,
+    };
+    s->uart_irq[1] = (Best1502pUartIrq) {
+        .uart = &s->uart2, .nvic = qdev_get_gpio_in(armv7m, 26),
+    };
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->uart1), 0,
                        qemu_allocate_irq(best1502p_uart_irq, &s->uart_irq[0], 0));
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->uart2), 0,
                        qemu_allocate_irq(best1502p_uart_irq, &s->uart_irq[1], 0));
-    /* The AP selects AON channel 1 on IRQ 46. Other timer IRQ routes
-     * remain unconnected until qualified. */
+    /* The X AP programs the fast timer pair for delayed DSI wake and
+     * framebuffer submission. Its timer table routes channels to IRQ12/13. */
+    if (s->best1502x) {
+        best1502p_timer_init(&s->timer2_state, &s->timer2,
+                             "best1502x.timer2", BEST1502X_TIMER2_BASE,
+                             6000000, 6000000, false);
+        memory_region_add_subregion_overlap(sysmem, BEST1502X_TIMER2_BASE,
+                                            &s->timer2, 2);
+        for (unsigned ch = 0; ch < 2; ch++) {
+            s->timer2_state.channel[ch].irq = qdev_get_gpio_in(armv7m, 12 + ch);
+        }
+    }
+    /* The AP selects AON channel 1 on IRQ 46. */
     s->timer1_state.channel[1].irq = qdev_get_gpio_in(armv7m, 46);
     if (s->p65_spi_crown) {
         miband_spi_init(s->crown_spi);
@@ -2029,6 +2426,16 @@ static void best1502p_init(MachineState *machine)
     /* The unified PMU handler uses external interrupt 42. Charger insertion
      * and removal are enabled/acknowledged through the ISPI register bus. */
     best1502p_ispi_connect_pmu_irq(&s->ispi_state, qdev_get_gpio_in(armv7m, 42));
+    if (s->media_chardev) {
+        Chardev *chr = qemu_chr_find(s->media_chardev);
+        if (!s->best1502x || !chr) {
+            error_report("media-chardev requires BEST1502X and a valid chardev");
+            exit(EXIT_FAILURE);
+        }
+        best1502x_media_init(&s->media, chr,
+                             memory_region_get_ram_ptr(&s->ram),
+                             qdev_get_gpio_in(armv7m, 36));
+    }
     if (s->q65_buttons) {
         if (s->touch_chip_id && s->touch_i2c_bus == BEST1502P_Q65_OTS_BUS) {
             error_report("Q65 optical crown needs a dedicated I2C endpoint on bus 3");
@@ -2066,6 +2473,14 @@ static void best1502p_init(MachineState *machine)
         miband_net_machine_init(machine, get_system_memory(), s->netdev,
                                 &error_fatal);
     }
+    if (s->motion_mailbox) {
+        memory_region_init_io(&s->motion_mmio, OBJECT(s),
+                              &best1502p_motion_ops, s,
+                              "best1502p.motion-mailbox", 0x1000);
+        memory_region_add_subregion_overlap(sysmem, BEST1502P_MOTION_BASE,
+                                            &s->motion_mmio, 2);
+        qemu_register_reset(best1502p_motion_reset, s);
+    }
     s->initialized = true;
 }
 
@@ -2090,22 +2505,36 @@ static void best1502p_class_init(ObjectClass *oc, void *data)
     mc->default_ram_size = BEST1502P_RAM_SIZE;
     mc->max_cpus = 1;
     object_class_property_add_str(oc, "p65-media-chardev",
-                                  best1502p_get_media_chardev,
-                                  best1502p_set_media_chardev);
+                                  best1502p_get_p65_media_chardev,
+                                  best1502p_set_p65_media_chardev);
     object_class_property_add_str(oc, "p65-media-status",
                                   best1502p_get_media_status, NULL);
     object_class_property_add_str(oc, "firmware-profile", best1502p_get_firmware,
                                   best1502p_set_firmware);
+    object_class_property_add_bool(oc, "best1502x",
+                                   best1502p_get_best1502x,
+                                   best1502p_set_best1502x);
+    object_class_property_add_bool(oc, "yaffs-inband",
+                                   best1502p_get_yaffs_inband,
+                                   best1502p_set_yaffs_inband);
     object_class_property_add_bool(oc, "panel-sleeping",
                                    best1502p_get_panel_sleeping, NULL);
     object_class_property_add_bool(oc, "diag-skip-binding", best1502p_get_skip_binding,
                                    best1502p_set_skip_binding);
     object_class_property_add_str(oc, "resource-image", best1502p_get_resource,
                                   best1502p_set_resource);
+    object_class_property_add_str(oc, "media-chardev",
+                                  best1502p_get_media_chardev,
+                                  best1502p_set_media_chardev);
     object_class_property_add_str(oc, "sensor-image", best1502p_get_sensor_image,
                                   best1502p_set_sensor_image);
     object_class_property_add_str(oc, "netdev", best1502p_get_netdev,
                                   best1502p_set_netdev);
+    object_class_property_add_bool(oc, "motion-mailbox",
+                                   best1502p_get_motion_mailbox,
+                                   best1502p_set_motion_mailbox);
+    object_class_property_add_str(oc, "imu-motion", NULL,
+                                  best1502p_set_imu_motion);
     object_class_property_add_str(oc, "flash-state", best1502p_get_flash_state,
                                   best1502p_set_flash_state);
     object_class_property_add(oc, "boot-sp", "uint32",
@@ -2117,6 +2546,11 @@ static void best1502p_class_init(ObjectClass *oc, void *data)
     object_class_property_add(oc, "flash-offset", "uint32",
                               best1502p_get_flash_offset,
                               best1502p_set_flash_offset, NULL, NULL);
+    object_class_property_add_bool(oc, "o65-crown", best1502p_get_crown,
+                                   best1502p_set_crown);
+    object_class_property_add_bool(oc, "o65-virtual-gauge",
+                                   best1502p_get_virtual_gauge,
+                                   best1502p_set_virtual_gauge);
     object_class_property_add_bool(oc, "charger-model",
                                    best1502p_get_charger_model,
                                    best1502p_set_charger_model);

@@ -30,10 +30,12 @@ RESULT = 0x23001000
 @unittest.skipUnless(os.environ.get("MIBAND_BEST1700_QEMU"),
                      "MIBAND_BEST1700_QEMU is not set")
 class BthTests(unittest.TestCase):
-    def machine(self, *, real=True, btc=False, tcg=False, image=None):
+    def machine(self, *, real=True, btc=False, tcg=False, image=None, motion=False):
         options = ",boot-sp=0x203ff000,boot-pc=0x101c0001"
         if real:
             options += ",bth-real-boot=on"
+        if motion:
+            options += ",s5-motion=on"
         if btc:
             options += ",btc-real-boot=on"
         args = ["-S", "-icount", "shift=3,sleep=off"] if tcg else []

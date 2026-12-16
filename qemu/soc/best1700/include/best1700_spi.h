@@ -8,6 +8,10 @@
 #define BEST1700_SPI_WINDOW 0x1000u
 /* Bounded model capacity; the physical FIFO depth is not established. */
 #define BEST1700_SPI_MODEL_FIFO_DEPTH 8
+#define BEST1700_SPI_MODEL_MAX_FIFO_DEPTH 32
+
+typedef uint32_t (*Best1700SpiTransfer)(void *opaque, uint32_t value,
+                                      unsigned bits, unsigned select);
 
 typedef struct Best1700Spi {
     MemoryRegion iomem;
@@ -19,26 +23,31 @@ typedef struct Best1700Spi {
     uint32_t prescale;
     uint32_t sample_max;
     uint32_t sample_delay;
-    uint32_t tx[BEST1700_SPI_MODEL_FIFO_DEPTH];
-    uint32_t rx[BEST1700_SPI_MODEL_FIFO_DEPTH];
+    unsigned fifo_depth;
+    uint32_t tx[BEST1700_SPI_MODEL_MAX_FIFO_DEPTH];
+    uint32_t rx[BEST1700_SPI_MODEL_MAX_FIFO_DEPTH];
     unsigned tx_head;
     unsigned tx_count;
     unsigned rx_head;
     unsigned rx_count;
     unsigned diagnostics;
+    unsigned trace_frames;
     bool active;
-    uint32_t active_tx;
     bool cs_active;
     unsigned cs_index;
     unsigned trace_events;
     struct SSIBus *bus;
     unsigned active_bits;
     uint32_t active_divider;
+    uint32_t active_tx;
+    unsigned active_select;
+    Best1700SpiTransfer transfer;
+    void *endpoint;
 } Best1700Spi;
 
 /* This is the digital SSP controller, not the analog ISPI protocol. The
- * caller supplies its bus address and input clock. No board device is
- * attached yet, so the sampled input is high for every transferred bit. */
+ * caller supplies its bus address and input clock. Without an endpoint,
+ * the sampled input is high for every transferred bit. */
 void best1700_spi_init(Best1700Spi *s, Object *owner, const char *name,
                        uint32_t input_hz);
 /* Optional board SSI bus; peripherals attach with -device ...,bus=NAME. */
