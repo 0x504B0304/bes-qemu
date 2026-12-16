@@ -35,6 +35,7 @@
 #include "best1700_ispi.h"
 #include "best1700_ispi_bus.h"
 #include "best1700_spi.h"
+#include "miband_peripherals.h"
 #include "best1700_apb_window.h"
 #include "best1700_uart.h"
 #include "best1700_aon.h"
@@ -376,6 +377,20 @@ struct Best1700MachineState {
     Best1700I2CState bth_i2c[BEST1700_I2C_COUNT];
     Best1700DsiState dsi;
     Best1700GpioState gpio;
+    Best1700GpioState sensor_gpio;
+    MiBandImu sensor_imu;
+    bool s5_motion;
+    uint32_t s5_crown;
+    struct {
+        QEMUTimer *timer;
+        uint8_t registers[128];
+        uint8_t command, response, write_data;
+        unsigned bits;
+        bool selected, clock_high, data_high;
+        int16_t sample;
+        int8_t queue[64];
+        unsigned head, count;
+    } crown;
     Best1700SdhciState emmc;
     Best1700TguState tgu;
     Best1700FlashState flash_controller;
@@ -681,6 +696,27 @@ static void best1700_set_bth_real_boot(Object *obj, bool value, Error **errp)
         return;
     }
     s->bth_real_boot = value;
+}
+
+static bool best1700_get_s5_motion(Object *obj, Error **errp)
+{
+    return MIBAND_BEST1700(obj)->s5_motion;
+}
+
+static void best1700_set_s5_motion(Object *obj, bool value, Error **errp)
+{
+    Best1700MachineState *s = MIBAND_BEST1700(obj);
+
+    if (s->workers_started) {
+        error_setg(errp, "s5-motion is startup-only");
+        return;
+    }
+    s->s5_motion = value;
+}
+
+static void best1700_set_imu_motion(Object *obj, const char *value, Error **errp)
+{
+    miband_imu_set_motion_string(&MIBAND_BEST1700(obj)->sensor_imu, value, errp);
 }
 
 static bool best1700_get_cp_real_boot(Object *obj, Error **errp)
@@ -1836,6 +1872,164 @@ static void best1700_bth_irq_input(void *opaque, int irq, int level)
     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->core[2].cpu), irq), level);
 }
 
+static void best1700_sensor_gpio_mask(void *opaque, unsigned bank, uint32_t mask)
+{
+    Best1700MachineState *s = opaque;
+
+    best1700_gpio_set_common_enable(&s->sensor_gpio, bank, mask);
+}
+
+static void best1700_sensor_gpio_irq(void *opaque, int irq, int level)
+{
+    Best1700MachineState *s = opaque;
+
+    for (unsigned bank = 0; bank < BEST1700_GPIO_BANKS; bank++) {
+        best1700_bth_power_set_gpio_wake(&s->bth_power, bank,
+            best1700_gpio_pending_sources(&s->sensor_gpio, bank));
+    }
+    qemu_set_irq(s->bth_irq[2], level);
+}
+
+/* P62LTE sensor firmware bit-bangs HX3507 on the BTH GPIO view. */
+enum {
+    S5_CROWN_CS = 1,
+    S5_CROWN_CLOCK = 2,
+    S5_CROWN_DATA = 3,
+    S5_CROWN_IRQ = 89,
+};
+
+static void best1700_crown_tick(void *opaque)
+{
+    Best1700MachineState *s = opaque;
+
+    if (s->crown.sample) {
+        s->crown.sample = 0;
+        s->crown.head = s->crown.count = 0;
+        best1700_gpio_set_input(&s->sensor_gpio, S5_CROWN_IRQ, false);
+        return;
+    }
+    if (s->crown.count) {
+        s->crown.sample = s->crown.queue[s->crown.head] * 225;
+        s->crown.head = (s->crown.head + 1) % ARRAY_SIZE(s->crown.queue);
+        s->crown.count--;
+        best1700_gpio_set_input(&s->sensor_gpio, S5_CROWN_IRQ, true);
+        timer_mod(s->crown.timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 350);
+    }
+}
+
+static uint8_t best1700_crown_read(Best1700MachineState *s, uint8_t reg)
+{
+    uint16_t motion = s->crown.sample;
+
+    switch (reg) {
+    case 0x00: return 0x35;
+    case 0x02: return motion ? 0x80 : 0;
+    case 0x03:
+        /* The scan command completes immediately in the emulated sensor. */
+        return s->crown.registers[reg] & ~1;
+    case 0x06:
+    case 0x08: return 0;
+    case 0x07: return motion;
+    case 0x09: return motion >> 8;
+    default: return s->crown.registers[reg];
+    }
+}
+
+static void best1700_crown_gpio(void *opaque, int pin, int level)
+{
+    Best1700MachineState *s = opaque;
+
+    if (pin == S5_CROWN_CS) {
+        if (level && s->crown.selected) {
+            if (s->crown.bits == 16 && (s->crown.command & 0x80)) {
+                s->crown.registers[s->crown.command & 0x7f] = s->crown.write_data;
+            } else if (s->crown.bits == 16 && s->crown.command == 0x09 &&
+                       s->crown.sample) {
+                s->crown.sample = 0;
+                best1700_gpio_set_input(&s->sensor_gpio, S5_CROWN_IRQ, false);
+                timer_del(s->crown.timer);
+                if (s->crown.count) {
+                    timer_mod(s->crown.timer,
+                              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 30);
+                }
+            }
+        }
+        if (!level && !s->crown.selected) {
+            s->crown.bits = 0;
+            s->crown.command = s->crown.write_data = 0;
+        }
+        s->crown.selected = !level;
+    } else if (pin == S5_CROWN_DATA) {
+        s->crown.data_high = level;
+    } else {
+        bool rising = level && !s->crown.clock_high;
+        s->crown.clock_high = level;
+        if (!rising || !s->crown.selected || s->crown.bits == 16) {
+            return;
+        }
+        if (s->crown.bits < 8) {
+            s->crown.command = (s->crown.command << 1) | s->crown.data_high;
+            if (s->crown.bits == 7 && !(s->crown.command & 0x80)) {
+                s->crown.response = best1700_crown_read(s, s->crown.command);
+            }
+        } else if (s->crown.command & 0x80) {
+            s->crown.write_data = (s->crown.write_data << 1) | s->crown.data_high;
+        } else {
+            best1700_gpio_set_input(&s->sensor_gpio, S5_CROWN_DATA,
+                                   (s->crown.response >> (15 - s->crown.bits)) & 1);
+        }
+        s->crown.bits++;
+    }
+}
+
+static void best1700_crown_reset(Best1700MachineState *s)
+{
+    QEMUTimer *timer = s->crown.timer;
+
+    timer_del(timer);
+    memset(&s->crown, 0, sizeof(s->crown));
+    s->crown.timer = timer;
+    best1700_gpio_set_input(&s->sensor_gpio, S5_CROWN_IRQ, false);
+    best1700_gpio_set_input(&s->sensor_gpio, S5_CROWN_DATA, true);
+}
+
+static void best1700_get_crown_pending(Object *obj, Visitor *v, const char *name,
+                                      void *opaque, Error **errp)
+{
+    Best1700MachineState *s = MIBAND_BEST1700(obj);
+    uint32_t pending = s->crown.count + !!s->crown.sample;
+
+    visit_type_uint32(v, name, &pending, errp);
+}
+
+static void best1700_set_crown_steps(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    Best1700MachineState *s = MIBAND_BEST1700(obj);
+    int32_t steps;
+
+    if (!visit_type_int32(v, name, &steps, errp)) {
+        return;
+    }
+    if (!steps || steps < -8 || steps > 8) {
+        error_setg(errp, "crown-steps must be in -8..-1 or 1..8");
+        return;
+    }
+    unsigned samples = 2 * abs(steps);
+    if (samples > ARRAY_SIZE(s->crown.queue) - s->crown.count) {
+        error_setg(errp, "optical crown queue is full");
+        return;
+    }
+    for (unsigned i = 0; i < samples; i++) {
+        unsigned tail = (s->crown.head + s->crown.count) % ARRAY_SIZE(s->crown.queue);
+        s->crown.queue[tail] = steps > 0 ? 1 : -1;
+        s->crown.count++;
+    }
+    if (!s->crown.sample && !timer_pending(s->crown.timer)) {
+        timer_mod(s->crown.timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
+    }
+}
+
 static void best1700_bth_cpu_reset_done(void *opaque)
 {
     Best1700MachineState *s = opaque;
@@ -2633,6 +2827,15 @@ static void best1700_reset(void *opaque)
         s->bth_wake_aggregate = false;
         for (unsigned i = 0; i < G_N_ELEMENTS(s->bth_spi); i++) {
             best1700_spi_reset(&s->bth_spi[i]);
+        }
+        if (s->s5_motion || s->s5_crown) {
+            best1700_gpio_reset(&s->sensor_gpio);
+        }
+        if (s->s5_crown) {
+            best1700_crown_reset(s);
+        }
+        if (s->s5_motion) {
+            miband_imu_reset(&s->sensor_imu);
         }
         best1700_bth_timing_reset(&s->bth_timing);
         best1700_bth_memsc_reset(&s->bth_memsc);
@@ -3497,6 +3700,47 @@ static void best1700_set_bt_mailbox(Object *obj, const char *value, Error **errp
     s->bt_mailbox = g_strdup(value);
 }
 
+enum {
+    S5_MOTION_CS = 9,
+    S5_MOTION_INT = 16,
+    BEST1700_GPIO_IRQ = 2,
+};
+
+static void best1700_s5_motion_cs(void *opaque, int pin, int high)
+{
+    miband_imu_select(opaque, true, high != 0);
+}
+
+static void best1700_s5_motion_irq(void *opaque)
+{
+    Best1700MachineState *s = opaque;
+
+    best1700_gpio_set_input(&s->sensor_gpio, S5_MOTION_INT, false);
+    best1700_gpio_set_input(&s->sensor_gpio, S5_MOTION_INT, true);
+    best1700_gpio_set_input(&s->sensor_gpio, S5_MOTION_INT, false);
+}
+
+static uint32_t best1700_s5_motion_transfer(void *opaque, uint32_t value,
+                                           unsigned bits, unsigned select)
+{
+    if (bits == 8 && select == 0) {
+        return miband_imu_transfer(opaque, value);
+    }
+    return UINT32_MAX;
+}
+
+static void best1700_s5_motion_init(Best1700MachineState *s)
+{
+    miband_imu_init(&s->sensor_imu, MIBAND_IMU_BMI270, best1700_s5_motion_irq, s);
+    qdev_connect_gpio_out_named(DEVICE(&s->sensor_gpio), "output", S5_MOTION_CS,
+        qemu_allocate_irq(best1700_s5_motion_cs, &s->sensor_imu, 0));
+    /* The stock BTH SSP driver pipelines up to 32 unread frames. A
+     * smaller RX queue drops frames and strands the polling receive loop. */
+    s->bth_spi[0].fifo_depth = BEST1700_SPI_MODEL_MAX_FIFO_DEPTH;
+    s->bth_spi[0].transfer = best1700_s5_motion_transfer;
+    s->bth_spi[0].endpoint = &s->sensor_imu;
+}
+
 static void best1700_init(MachineState *machine)
 {
     bes_runtime_config_lock();
@@ -3507,6 +3751,9 @@ static void best1700_init(MachineState *machine)
     static const hwaddr bth_i2c_base[BEST1700_I2C_COUNT] = {
         0x50006000, 0x50007000, 0x50008000, 0x5000a000, 0x5000d000,
     };
+    if (s->s5_motion && !s->bth_real_boot) {
+        error_setg(&error_fatal, "s5-motion requires bth-real-boot");
+    }
     if (s->btc_real_boot && !s->bth_real_boot) {
         error_setg(&error_fatal,
                    "btc-real-boot requires bth-real-boot for shared SRAM ownership");
@@ -3715,7 +3962,42 @@ static void best1700_init(MachineState *machine)
                        s->image_code_offset[2],
                        BEST1700_RAM_BASE + BEST1700_RAM_SIZE - 16,
                        BEST1700_STUB_PC, false);
+    if (s->s5_crown || s->s5_motion) {
+        if (s->s5_crown > 1 || !s->bth_real_boot) {
+            error_setg(&error_fatal, "s5-crown must be 1 and requires bth-real-boot");
+        }
+        object_initialize_child(OBJECT(s), "sensor-gpio", &s->sensor_gpio,
+                                TYPE_BEST1700_GPIO);
+        sysbus_realize(SYS_BUS_DEVICE(&s->sensor_gpio), &error_fatal);
+        for (unsigned i = 0; i < BEST1700_GPIO_MMIO_COUNT; i++) {
+            /* The shared PSC owns the BTH interrupt gate/status registers. */
+            if (i >= BEST1700_GPIO_BANKS && i < 3 * BEST1700_GPIO_BANKS) {
+                continue;
+            }
+            memory_region_add_subregion_overlap(&s->core[2].space,
+                best1700_gpio_mmio_base[i],
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->sensor_gpio), i), 2);
+        }
+        best1700_bth_power_connect_gpio(&s->bth_power, s, best1700_sensor_gpio_mask);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->sensor_gpio), 0,
+                           qemu_allocate_irq(best1700_sensor_gpio_irq, s, 0));
+    }
+    if (s->s5_crown) {
+        for (unsigned pin = S5_CROWN_CS; pin <= S5_CROWN_DATA; pin++) {
+            qdev_connect_gpio_out_named(DEVICE(&s->sensor_gpio), "output", pin,
+                qemu_allocate_irq(best1700_crown_gpio, s, pin));
+        }
+        s->crown.timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, best1700_crown_tick, s);
+        best1700_crown_reset(s);
+        object_property_add(OBJECT(s), "crown-pending", "uint32",
+                            best1700_get_crown_pending, NULL, NULL, NULL);
+        object_property_add(OBJECT(s), "crown-steps", "int32", NULL,
+                            best1700_set_crown_steps, NULL, NULL);
+    }
     best1700_open_bth_nor(s);
+    if (s->s5_motion) {
+        best1700_s5_motion_init(s);
+    }
     if (s->bth_real_boot) {
         /*
          * BTH owns two DMA instances. Their register blocks share the
@@ -3919,6 +4201,7 @@ static void best1700_instance_init(Object *obj)
     Best1700MachineState *s = MIBAND_BEST1700(obj);
     object_initialize_child(obj, "dsi", &s->dsi, TYPE_BEST1700_DSI);
     object_initialize_child(obj, "gpio", &s->gpio, TYPE_BEST1700_GPIO);
+    object_property_add_uint32_ptr(obj, "s5-crown", &s->s5_crown, OBJ_PROP_FLAG_READWRITE);
     object_initialize_child(obj, "emmc", &s->emmc, TYPE_BEST1700_SDHCI);
     object_initialize_child(obj, "sec", &s->sec, TYPE_BEST1700_SEC);
     object_initialize_child(obj, "flash-controller", &s->flash_controller,
@@ -4089,6 +4372,9 @@ static void best1700_machine_class_init(ObjectClass *oc, void *data)
                               best1700_get_btc_correction_ns,
                               best1700_set_btc_correction_ns, NULL, NULL);
     object_class_property_add_str(oc, "bth-status", best1700_get_bth_status, NULL);
+    object_class_property_add_bool(oc, "s5-motion", best1700_get_s5_motion,
+                                   best1700_set_s5_motion);
+    object_class_property_add_str(oc, "imu-motion", NULL, best1700_set_imu_motion);
     object_class_property_add_bool(oc, "cp-real-boot", best1700_get_cp_real_boot,
                                    best1700_set_cp_real_boot);
     object_class_property_add_str(oc, "cp-status", best1700_get_cp_status, NULL);

@@ -1,5 +1,6 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/bitops.h"
 #include "hw/core/cpu.h"
 #include "best1502p_spi.h"
 #include "best1502p_nor.h"
@@ -23,9 +24,58 @@ void best1502p_spi_set_nor(Best1502pSpi *spi, Best1502pNor *nor)
     spi->nor = nor;
 }
 
-static void spi_execute(Best1502pSpi *spi, uint8_t opcode)
+void best1502p_spi_reset(void *opaque)
+{
+    Best1502pSpi *spi = opaque;
+    hwaddr base = spi->base;
+    Best1502pNor *nor = spi->nor;
+
+    best1502p_spi_init(spi, base);
+    best1502p_spi_set_nor(spi, nor);
+    best1502p_nor_reset(nor);
+}
+
+static void spi_finish_program(Best1502pSpi *spi)
+{
+    if (spi->program_length && spi->tx_count == spi->program_length) {
+        best1502p_nor_program(spi->nor, spi->program_address,
+                             spi->tx_fifo, spi->tx_count);
+        spi->program_length = 0;
+        spi->tx_count = 0;
+    }
+}
+
+static void spi_execute(Best1502pSpi *spi, uint32_t command)
 {
     unsigned rx_capacity = sizeof(spi->rx_fifo);
+    uint8_t opcode = command;
+
+    if (spi->nor && spi->nor->sector_size) {
+        unsigned length = extract32(spi->regs[1], 12, 13);
+
+        if (spi->program_length) {
+            /* A new command aborts an incomplete TX transfer. */
+            spi->nor->write_enable = false;
+            spi->program_length = 0;
+            spi->tx_count = 0;
+        }
+        if (opcode == 0x20) {
+            best1502p_nor_erase(spi->nor, command >> 8);
+        } else if (opcode == 0x32 && length &&
+                   length <= sizeof(spi->tx_fifo) && spi->tx_count <= length &&
+                   (command >> 8) % sizeof(spi->tx_fifo) + length <=
+                       sizeof(spi->tx_fifo)) {
+            spi->program_address = command >> 8;
+            spi->program_length = length;
+            spi_finish_program(spi);
+            return;
+        }
+        /* The driver can queue the first TX bytes before issuing WREN. */
+        if (opcode == 0x06 && length) {
+            spi->nor->write_enable = true;
+            return;
+        }
+    }
 
     spi->rx_count = 0;
     spi->rx_index = 0;
@@ -34,7 +84,15 @@ static void spi_execute(Best1502pSpi *spi, uint8_t opcode)
      * uses the normal three-byte command.  Reflect that wire length at the
      * package boundary so the NOR model can keep its protocol semantics
      * independent from controller register details. */
-    if (opcode == 0x9f && spi->regs[0x14 >> 2] == 0x00084000) {
+    /* Newer (NuttX 12.x, REDMI Watch 7) drivers also calibrate the sample
+     * delay by repeating this probe in mode 0x2N000 (N = delay step); it is
+     * the same dual-die read and expects the same six-byte encoding. */
+    /* Command bits 15..12 give the read length in nibbles: 0xc (six bytes,
+     * both dies) or 0x6 (three bytes, one die, e.g. the sensor-hub NOR). */
+    if (opcode == 0x9f && ((spi->regs[0] >> 12) & 0xf) == 0x6) {
+        rx_capacity = 3;
+    } else if (opcode == 0x9f && (spi->regs[0x14 >> 2] == 0x00084000 ||
+                           (spi->regs[0x14 >> 2] & ~0x7000u) == 0x00020000)) {
         rx_capacity = 6;
     } else if (opcode == 0x9f) {
         rx_capacity = 3;
@@ -98,9 +156,10 @@ bool best1502p_spi_write(Best1502pSpi *spi, hwaddr offset,
     if (offset == 0x08) {
         for (unsigned i = 0; i < size && spi->tx_count < sizeof(spi->tx_fifo); i++) {
             spi->tx_fifo[spi->tx_count++] = (uint8_t)(value >> (i * 8));
+            spi_finish_program(spi);
         }
     } else if (offset == 0x00 && size == sizeof(uint32_t)) {
-        spi_execute(spi, (uint8_t)value);
+        spi_execute(spi, value);
     } else if (offset == 0x04 && (value & 1)) {
         spi->rx_index = 0;
     }

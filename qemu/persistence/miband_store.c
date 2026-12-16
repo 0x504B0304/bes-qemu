@@ -1,5 +1,6 @@
 /* Private append-only flash store. Original firmware/resource files stay read-only.
- * Each completed guest flash operation is fdatasync'd before returning success.
+ * By default guest writes are synced before returning success. Deferred NAND
+ * keeps the latest page contents and block erases in memory until close.
  * This is a flash-state journal, not CPU/RAM migration. */
 #include "miband_store.h"
 #include <glib.h>
@@ -19,7 +20,9 @@
 #define MASS_MAX_BYTES (64u * 1024u * 1024u + 26u)
 struct MiBandStore {
     int fd, lock;
+    char *path;
     unsigned nor_bytes, page_bytes, page_count;
+    GHashTable *pending_pages, *pending_erases;
     uint64_t operations, elapsed_us, max_us, histogram[32];
 };
 
@@ -32,15 +35,23 @@ static uint32_t get32(const uint8_t *b)
 { return (uint32_t)b[0] | (uint32_t)b[1]<<8 | (uint32_t)b[2]<<16 | (uint32_t)b[3]<<24; }
 static void put32(uint8_t *b, uint32_t v)
 { for (unsigned i=0;i<4;i++) b[i]=v>>(8*i); }
-static void write_all(int fd, const void *data, size_t length)
+static int write_bytes(int fd, const void *data, size_t length)
 {
     const uint8_t *p=data;
     while (length) {
         ssize_t n=write(fd,p,length);
         if (n<0 && errno==EINTR) continue;
-        if (n<=0) fail("write failed; guest operation not acknowledged");
+        if (n <= 0) {
+            if (!n) errno = EIO;
+            return -1;
+        }
         p+=n;length-=n;
     }
+    return 0;
+}
+static void write_all(int fd, const void *data, size_t length)
+{
+    if (write_bytes(fd, data, length)) fail("write failed; guest operation not acknowledged");
 }
 static size_t read_all(int fd, void *data, size_t length)
 {
@@ -87,6 +98,7 @@ MiBandStore *miband_store_open_geometry(const char *path,const uint8_t base[32],
            page_count <= 0x1000000 && !(page_count % 64))))
         fail("unsupported flash geometry");
     MiBandStore *s=g_new0(MiBandStore,1);
+    s->path = g_strdup(path);
     s->nor_bytes=nor_bytes;s->page_bytes=page_bytes;s->page_count=page_count;
     char *lock_path=g_strconcat(path,".lock",NULL);
     s->lock=g_open(lock_path,O_RDWR|O_CREAT|O_BINARY|O_CLOEXEC|O_NOFOLLOW,0600);
@@ -136,17 +148,48 @@ MiBandStore *miband_store_open_geometry(const char *path,const uint8_t base[32],
     }
     return s;
 }
-void miband_store_append(MiBandStore *s,unsigned type,unsigned addr,const uint8_t *data,unsigned size)
+static int write_record(int fd, unsigned type, unsigned addr,
+                         const uint8_t *data, unsigned size)
 {
-    if (!s) return;
-    int64_t started = g_get_monotonic_time();
-    validate(s,type,addr,size);
     uint8_t rec[16];put32(rec,type);put32(rec+4,addr);put32(rec+8,size);
     uint32_t crc=crc32(0,rec,12);
     /* zlib treats NULL as a CRC initialization request, including length 0. */
     if (size) crc=crc32(crc,data,size);
     put32(rec+12,crc);
-    write_all(s->fd,rec,sizeof(rec));write_all(s->fd,data,size);sync_file(s->fd);
+    if (write_bytes(fd, rec, sizeof(rec))) return -1;
+    return write_bytes(fd, data, size);
+}
+
+void miband_store_defer_nand(MiBandStore *s)
+{
+    g_assert(s->page_count && !s->pending_pages);
+    s->pending_pages = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                             NULL, g_free);
+    s->pending_erases = g_hash_table_new(g_direct_hash, g_direct_equal);
+}
+
+void miband_store_append(MiBandStore *s,unsigned type,unsigned addr,const uint8_t *data,unsigned size)
+{
+    if (!s) return;
+    validate(s,type,addr,size);
+    if (s->pending_pages && type == MB_STORE_PAGE) {
+        g_hash_table_replace(s->pending_pages, GUINT_TO_POINTER(addr),
+                             g_memdup2(data, size));
+        return;
+    }
+    if (s->pending_pages && type == MB_STORE_ERASE) {
+        g_hash_table_add(s->pending_erases, GUINT_TO_POINTER(addr));
+        for (unsigned i = 0; i < 64; i++) {
+            g_hash_table_remove(s->pending_pages, GUINT_TO_POINTER(addr * 64 + i));
+        }
+        return;
+    }
+    g_assert(!s->pending_pages || type == MB_STORE_NOR);
+    int64_t started = g_get_monotonic_time();
+    if (write_record(s->fd, type, addr, data, size)) {
+        fail("write failed; guest operation not acknowledged");
+    }
+    sync_file(s->fd);
     uint64_t elapsed = g_get_monotonic_time() - started;
     unsigned bucket = 0;
     while (bucket < 31 && elapsed > (UINT64_C(1) << bucket)) bucket++;
@@ -165,6 +208,74 @@ static uint64_t store_percentile(MiBandStore *s, unsigned percent)
     }
     return s->max_us;
 }
+static int copy_journal(int from, int to)
+{
+    uint8_t buffer[65536];
+    ssize_t count;
+
+    if (lseek(from, 0, SEEK_SET) < 0) return -1;
+    for (;;) {
+        count = read(from, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return count < 0 ? -1 : 0;
+        if (write_bytes(to, buffer, count)) return -1;
+    }
+}
+
+static int append_pending_nand(MiBandStore *s, int fd)
+{
+    GHashTableIter iter;
+    gpointer address, data;
+
+    /* Each pending page is the final full page (including OOB). An erase
+     * removes any older cached pages in its block, so replay erases first. */
+    g_hash_table_iter_init(&iter, s->pending_erases);
+    while (g_hash_table_iter_next(&iter, &address, NULL)) {
+        if (write_record(fd, MB_STORE_ERASE, GPOINTER_TO_UINT(address), NULL, 0)) {
+            return -1;
+        }
+    }
+    g_hash_table_iter_init(&iter, s->pending_pages);
+    while (g_hash_table_iter_next(&iter, &address, &data)) {
+        if (write_record(fd, MB_STORE_PAGE, GPOINTER_TO_UINT(address), data,
+                         s->page_bytes)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void commit_pending_nand(MiBandStore *s)
+{
+    if (!g_hash_table_size(s->pending_erases) &&
+        !g_hash_table_size(s->pending_pages)) {
+        return;
+    }
+
+    /* Hold the separate lock across replacement. The old journal remains
+     * replayable even if the process is killed while building the new one. */
+    char *temporary = g_strconcat(s->path, ".writeback-XXXXXX", NULL);
+    int fd = g_mkstemp_full(temporary, O_WRONLY | O_BINARY | O_CLOEXEC, 0600);
+    if (fd < 0) fail("cannot create NAND writeback journal");
+    int error = 0;
+    if (copy_journal(s->fd, fd) || append_pending_nand(s, fd) || bes_data_sync(fd)) {
+        error = errno;
+    }
+    if (close(fd) && !error) error = errno;
+    if (close(s->fd) && !error) error = errno;
+    s->fd = -1;
+    if (!error && bes_replace(temporary, s->path)) error = errno;
+    if (error) {
+        g_unlink(temporary);
+        errno = error;
+        fail("could not commit NAND writeback journal");
+    }
+    g_free(temporary);
+    char *parent = g_path_get_dirname(s->path);
+    if (bes_dir_sync(parent)) fail("NAND writeback directory sync failed");
+    g_free(parent);
+}
+
 void miband_store_close(MiBandStore *s)
 {
     if (s) {
@@ -176,6 +287,14 @@ void miband_store_close(MiBandStore *s)
                     " p99_upper_us=%" G_GUINT64_FORMAT "\n",
                     s->operations, s->elapsed_us, s->max_us,
                     store_percentile(s,50), store_percentile(s,95), store_percentile(s,99));
-        close(s->fd); close(s->lock); g_free(s);
+        if (s->pending_pages) {
+            commit_pending_nand(s);
+            g_hash_table_destroy(s->pending_pages);
+            g_hash_table_destroy(s->pending_erases);
+        }
+        if (s->fd >= 0) close(s->fd);
+        close(s->lock);
+        g_free(s->path);
+        g_free(s);
     }
 }

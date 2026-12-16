@@ -542,6 +542,7 @@ static void gpu_dump_draw_inputs(MiBandGpu *gpu, const uint8_t *data,
 
 typedef enum GpuSourceKind {
     GPU_SOURCE_A8_LINEAR,
+    GPU_SOURCE_INDEX1_POINT,
     GPU_SOURCE_INDEX8_POINT,
     GPU_SOURCE_INDEX8_BILINEAR,
     GPU_SOURCE_BGRA8888_POINT,
@@ -577,6 +578,10 @@ static bool gpu_source_layout(MiBandGpu *gpu, uint32_t format,
         *kind = GPU_SOURCE_A8_LINEAR;
         bytes = 1;
         break;
+    case 0x01000300:
+        /* N67 pairing QR: byte stride, eight palette indices per byte. */
+        *kind = GPU_SOURCE_INDEX1_POINT;
+        return (uint64_t)register_stride * 8 >= width;
     case 0x01000900:
         *kind = GPU_SOURCE_INDEX8_POINT;
         bytes = 1;
@@ -694,6 +699,12 @@ static uint32_t gpu_source_sample(MiBandGpu *gpu, const uint8_t *src,
                                   uint32_t stride, int x, int y,
                                   GpuSourceKind kind)
 {
+    if (kind == GPU_SOURCE_INDEX1_POINT) {
+        uint8_t packed = src[(size_t)y * stride + (x >> 3)];
+
+        /* The leftmost texel is in the least significant bit. */
+        return gpu->states[0xb00 + ((packed >> (x & 7)) & 1)];
+    }
     if (kind == GPU_SOURCE_BGRA5551_POINT) {
         return miband_gpu_pixel_read(src + (size_t)y * stride + (size_t)x * 2,
                                     0x105);
@@ -745,7 +756,8 @@ static uint32_t gpu_sample_source(MiBandGpu *gpu, const uint8_t *src,
                                   GpuSourceKind kind)
 {
     bool pad = kind == GPU_SOURCE_BGRA8888_LINEAR_PAD;
-    bool point = kind == GPU_SOURCE_INDEX8_POINT ||
+    bool point = kind == GPU_SOURCE_INDEX1_POINT ||
+                 kind == GPU_SOURCE_INDEX8_POINT ||
                  kind == GPU_SOURCE_BGRA8888_POINT ||
                  kind == GPU_SOURCE_BGR888_POINT ||
                  kind == GPU_SOURCE_BGR565_POINT ||

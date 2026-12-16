@@ -11,6 +11,39 @@ from tests.test_best1700_peripherals_qtest import QtestMachine
 PATH = '/chardevs/bes-virtual-h4'
 
 
+@unittest.skipUnless(os.environ.get('MIBAND_BEST1502P_QEMU'), 'native QEMU required')
+class ConsoleWakeTests(unittest.TestCase):
+    def test_o65_wakes_only_virtual_console_rx(self):
+        for variant, backend, wake in [('on', 'virtual-h4:02:11:22:33:44:55', True),
+                                       ('off', 'virtual-h4:02:11:22:33:44:55', False),
+                                       ('on', 'synthetic', False)]:
+            with self.subTest(variant=variant, backend=backend), socket.socket() as listener:
+                listener.bind(('127.0.0.1', 0))
+                listener.settimeout(5)
+                listener.listen()
+                machine = QtestMachine(os.environ['MIBAND_BEST1502P_QEMU'],
+                    machine_name='miband-best1502p',
+                    machine_options=f',best1502x={variant},bt-backend={backend}',
+                    serial_backends=[f'tcp:127.0.0.1:{listener.getsockname()[1]}', 'none'])
+                try:
+                    uart = 0x4000c000
+                    with listener.accept()[0] as console:
+                        machine.write32(uart + 0x30, 0x301)
+                        for mask in (0, 0x200):
+                            machine.write32(uart + 0x38, mask)
+                            self.assertEqual(machine.read32(uart + 0x38), mask)
+                            console.sendall(b'x')
+                            deadline = time.monotonic() + 3
+                            while machine.read32(uart + 0x18) & 0x10:
+                                self.assertLess(time.monotonic(), deadline)
+                            self.assertEqual(machine.read32(uart + 0x40),
+                                             0x10 if wake and mask else 0)
+                            self.assertEqual(machine.read32(uart), ord('x'))
+                            self.assertEqual(machine.read32(uart + 0x40), 0)
+                finally:
+                    machine.close()
+
+
 @unittest.skipUnless(os.environ.get('MIBAND_BEST1700_QEMU'), 'native QEMU required')
 class VirtualH4Tests(unittest.TestCase):
     def machine(self, mac):

@@ -15,5 +15,7 @@ MiBandStore *miband_store_open_geometry(const char *, const uint8_t[32],
                                       const uint8_t *, unsigned, unsigned,
                                       unsigned, MiBandRestore, void *);
 void miband_store_append(MiBandStore *, unsigned, unsigned, const uint8_t *, unsigned);
+/* Cache only NAND page/erase changes. Close commits the pending changes. */
+void miband_store_defer_nand(MiBandStore *);
 void miband_store_close(MiBandStore *);
 #endif

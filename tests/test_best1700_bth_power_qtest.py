@@ -34,7 +34,7 @@ class BthPowerTests(unittest.TestCase):
     assemble = BthTests.assemble
 
     @contextmanager
-    def machine(self, *, tcg=False, multi=False):
+    def machine(self, *, tcg=False, multi=False, crown=False):
         args = ["-smp", "3", "-d", "unimp"]
         if tcg or multi:
             args += ["-S"]
@@ -44,7 +44,8 @@ class BthPowerTests(unittest.TestCase):
             os.environ["MIBAND_BEST1700_QEMU"],
             image_payload=b"\xfe\xe7" + bytes(32),
             machine_options=",cp-real-boot=on,bth-real-boot=on,"
-                            "boot-sp=0x203ff000,boot-pc=0x101c0001",
+                            "boot-sp=0x203ff000,boot-pc=0x101c0001" +
+                            (",s5-crown=1" if crown else ""),
             accel="tcg,thread=multi" if multi else "tcg" if tcg else "qtest",
             extra_args=args)
         try:
@@ -126,6 +127,51 @@ class BthPowerTests(unittest.TestCase):
             self.assertEqual(q.read32(PSC + STATE), 0x100)
             # PSC cannot release the independent, still asserted CMU reset.
             self.assert_core(q, "held-reset")
+
+    def test_s5_crown_bth_gpio_uses_psc_gate_and_status(self):
+        code = self.assemble(r"""
+.syntax unified
+.arch armv8-m.main
+.thumb
+.global reset_a
+.thumb_func
+reset_a:
+    cpsid i
+    ldr r0, =0x4008a000
+    mov.w r1, #0x02000000
+    str r1, [r0, #0x3c]
+    str r1, [r0, #0x30]
+    str r1, [r0, #0x1c]
+    ldr r0, =0x23001000
+    str r1, [r0]
+1:  b 1b
+""", base=CODE)
+        with self.machine(multi=True, crown=True) as q:
+            q.write(VECTOR, struct.pack("<II", 0x230BFF00, CODE | 1))
+            q.write(CODE + 0x20000000, code)
+            q.write32(AON + 0xB8, VECTOR)
+            q.qmp("cont")
+            q.write32(AON + 0xCC, 0x300)
+            mask = 1 << 25
+            self.await_word(q, 0, mask)
+
+            q.command("set_irq_in /machine/sensor-gpio input 89 1")
+            self.assertEqual(q.read32(PSC + 0x1DC), 0)
+            self.assertFalse(q.irq(2))
+            q.write32(PSC + 0x1D8, mask)
+            self.assertEqual(q.read32(PSC + 0x1DC), mask)
+            self.assertTrue(q.irq(2))
+            q.write32(PSC + 0x1D8, 0)
+            self.assertEqual(q.read32(PSC + 0x1DC), 0)
+            self.assertFalse(q.irq(2))
+            q.write32(PSC + 0x1D8, mask)
+            self.assertTrue(q.irq(2))
+            q.command("set_irq_in /machine/sensor-gpio input 89 0")
+            self.assertEqual(q.read32(PSC + 0x1DC), 0)
+            self.assertFalse(q.irq(2))
+            q.qmp("system_reset")
+            self.assertEqual(q.read32(PSC + 0x1D8), 0)
+            self.assertFalse(q.irq(2))
 
     def test_lpu_completion_requires_an_automatic_cycle_and_is_read_only(self):
         with self.machine() as q:

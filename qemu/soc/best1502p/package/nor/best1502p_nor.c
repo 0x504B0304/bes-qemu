@@ -26,6 +26,38 @@ void best1502p_nor_reset(Best1502pNor *nor)
     nor->write_enable = false;
 }
 
+void best1502p_nor_erase(Best1502pNor *nor, uint32_t address)
+{
+    unsigned size = nor->sector_size;
+
+    if (!size || !nor->write_enable) {
+        return;
+    }
+    nor->write_enable = false;
+    address &= ~(size - 1);
+    if (address > nor->size || size > nor->size - address) {
+        return;
+    }
+    memset(nor->backing + address, 0xff, size);
+    nor->changed(nor->write_opaque, address, size);
+}
+
+void best1502p_nor_program(Best1502pNor *nor, uint32_t address,
+                          const uint8_t *data, unsigned size)
+{
+    if (!nor->sector_size || !nor->write_enable) {
+        return;
+    }
+    nor->write_enable = false;
+    if (!size || address > nor->size || size > nor->size - address) {
+        return;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        nor->backing[address + i] &= data[i];
+    }
+    nor->changed(nor->write_opaque, address, size);
+}
+
 static unsigned nor_copy(Best1502pNor *nor, uint32_t address,
                          uint8_t *rx, unsigned count)
 {

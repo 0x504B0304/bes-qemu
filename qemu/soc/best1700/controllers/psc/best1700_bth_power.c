@@ -229,6 +229,9 @@ static MemTxResult bth_power_write(void *opaque, hwaddr offset,
     if (bank >= 0) {
         if (!status) {
             s->gpio_mask[bank] = value;
+            if (s->set_gpio_mask) {
+                s->set_gpio_mask(s->gpio_opaque, bank, value);
+            }
             bth_power_update_wake(s);
         }
         return MEMTX_OK;
@@ -382,6 +385,13 @@ void best1700_bth_power_set_wake(Best1700BthPower *s, uint32_t sources)
 {
     s->wake_sources = sources & BEST1700_BTH_WAKE_MASK;
     bth_power_update_wake(s);
+}
+
+void best1700_bth_power_connect_gpio(Best1700BthPower *s, void *opaque,
+                                     Best1700BthGpioMaskFn set_mask)
+{
+    s->gpio_opaque = opaque;
+    s->set_gpio_mask = set_mask;
 }
 
 void best1700_bth_power_set_gpio_wake(Best1700BthPower *s, unsigned bank,

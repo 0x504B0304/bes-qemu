@@ -119,8 +119,11 @@ bool miband_gpio_read(MiBandGpio *gpio, hwaddr address, unsigned size,
             return true;
         }
         if (address == gpio_bank_base[bank] + 0x50 &&
-            gpio->input_driven[bank]) {
-            *result = gpio->input[bank];
+            (gpio->input_driven[bank] || gpio->output_enable[bank])) {
+            /* The pad-level register reads back levels driven by the AP
+             * as well as external input pins in the same bank. */
+            *result = (gpio->output[bank] & gpio->output_enable[bank]) |
+                      (gpio->input[bank] & ~gpio->output_enable[bank]);
             return true;
         }
         if (address == GPIO_COMMON_ENABLE + bank * 4) {
@@ -159,6 +162,14 @@ bool miband_gpio_write(MiBandGpio *gpio, hwaddr address, unsigned size,
             }
             changed = (old_output ^ gpio->output[bank]) |
                       (old_enable ^ gpio->output_enable[bank]);
+            if (changed && qemu_loglevel_mask(LOG_UNIMP) &&
+                gpio->output_trace_events < 512) {
+                gpio->output_trace_events++;
+                qemu_log_mask(LOG_UNIMP, "miband GPIO outputs bank=%u "
+                              "changed=%08" PRIx32 " level=%08" PRIx32
+                              " mask=%08" PRIx32 "\n", bank, changed,
+                              gpio->output[bank], gpio->output_enable[bank]);
+            }
             for (unsigned bit = 0; bit < 32; bit++) {
                 if (changed & (1u << bit)) {
                     gpio_notify_output(gpio, bank * 32 + bit);
@@ -186,6 +197,15 @@ bool miband_gpio_write(MiBandGpio *gpio, hwaddr address, unsigned size,
             }
         } else {
             continue;
+        }
+        if (address != base + 0x4c && qemu_loglevel_mask(LOG_UNIMP) &&
+            gpio->config_trace_events < 256) {
+            gpio->config_trace_events++;
+            qemu_log_mask(LOG_UNIMP, "miband GPIO config bank=%u addr=%08"
+                          HWADDR_PRIx " enable=%08" PRIx32 " mask=%08" PRIx32
+                          " common=%08" PRIx32 "\n", bank, address,
+                          gpio->irq_enable[bank], gpio->irq_mask[bank],
+                          gpio->common_enable[bank]);
         }
         miband_gpio_update_irq(gpio);
         return true;

@@ -147,6 +147,9 @@ struct MiBandMachineState {
     MiBandIspi ispi;
     MiBandCharger charger;
     MiBandSpi spi[2];
+    uint32_t bmi270_cs_gpio;
+    uint32_t bmi270_irq_gpio;
+    MiBandImuModel imu_model;
     MiBandFlash flash_ctrl[MIBAND_FLASH_COUNT];
     MiBandFlashStorage flash_storage;
     MiBandDma dma;
@@ -286,6 +289,7 @@ static void miband_workers_reset(void *opaque)
         miband_zinitix_reset(&s->zinitix);
     }
     miband_gpio_reset_outputs(&s->gpio);
+    miband_imu_reset(&s->spi[0].imu);
     if (s->guest_reset_shutdown) {
         /* The synthetic backend has no external transport owner to tear
          * down.  Stop before asking QEMU to exit, matching the physical-HCI
@@ -525,6 +529,15 @@ static const MemoryRegionOps miband_mmio_ops = {
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
 };
+
+static void miband_bmi270_irq(void *opaque)
+{
+    MiBandMachineState *s = opaque;
+
+    if (s->bmi270_irq_gpio != UINT32_MAX) {
+        miband_gpio_raise_edge(&s->gpio, s->bmi270_irq_gpio);
+    }
+}
 
 static void miband_init(MachineState *machine)
 {
@@ -856,6 +869,11 @@ static void miband_init(MachineState *machine)
         miband_charger_connect(&s->charger, &signals);
     }
     miband_spi_init(s->spi);
+    if (s->bmi270_cs_gpio != UINT32_MAX) {
+        miband_imu_init(&s->spi[0].imu, s->imu_model, miband_bmi270_irq, s);
+        miband_gpio_connect_output(&s->gpio, s->bmi270_cs_gpio,
+                                   miband_imu_select, &s->spi[0].imu);
+    }
     miband_memsc_init(&s->memsc);
     /* The AP rejects the reset path when the cached metal byte is zero;
      * best1503-compatible traces accept revisions 3..5.  Use the lowest
@@ -2191,6 +2209,57 @@ static void miband_set_firmware_profile(Object *obj, const char *value, Error **
     error_setg(errp, "unknown loaded firmware profile %s", value);
 }
 
+static void miband_get_bmi270_cs_gpio(Object *obj, Visitor *v, const char *name,
+                                       void *opaque, Error **errp)
+{
+    MiBandMachineState *s = MIBAND_MACHINE(obj);
+    uint32_t *gpio = opaque ? &s->bmi270_irq_gpio : &s->bmi270_cs_gpio;
+    visit_type_uint32(v, name, gpio, errp);
+}
+
+static void miband_set_bmi270_cs_gpio(Object *obj, Visitor *v, const char *name,
+                                       void *opaque, Error **errp)
+{
+    MiBandMachineState *s = MIBAND_MACHINE(obj);
+    uint32_t pin;
+
+    if (s->workers_started) {
+        error_setg(errp, "%s is startup-only", name);
+    } else if (visit_type_uint32(v, name, &pin, errp)) {
+        if (pin >= ARRAY_SIZE(s->gpio.outputs) && pin != UINT32_MAX) {
+            error_setg(errp, "%s is not a valid GPIO", name);
+            return;
+        }
+        uint32_t *gpio = opaque ? &s->bmi270_irq_gpio : &s->bmi270_cs_gpio;
+        *gpio = pin;
+    }
+}
+
+/* One atomic frame: capability mask, acceleration XYZ in mg, rotation XYZ
+ * in millidegrees/s. A zero mask removes any previously injected sample. */
+static void miband_set_imu_motion(Object *obj, const char *value, Error **errp)
+{
+    MiBandMachineState *s = MIBAND_MACHINE(obj);
+    miband_imu_set_motion_string(&s->spi[0].imu, value, errp);
+}
+
+static void miband_set_imu_model(Object *obj, const char *value, Error **errp)
+{
+    MiBandMachineState *s = MIBAND_MACHINE(obj);
+
+    if (s->workers_started) {
+        error_setg(errp, "imu-model is startup-only");
+    } else if (!strcmp(value, "lsm6dso")) {
+        s->imu_model = MIBAND_IMU_LSM6DSO;
+    } else if (!strcmp(value, "bmi220")) {
+        s->imu_model = MIBAND_IMU_BMI220;
+    } else if (!strcmp(value, "bmi270")) {
+        s->imu_model = MIBAND_IMU_BMI270;
+    } else {
+        error_setg(errp, "Unsupported SPI motion sensor: %s", value);
+    }
+}
+
 static void miband_class_init(ObjectClass *oc, void *data)
 {
     static const char * const cpu_types[] = {
@@ -2225,6 +2294,20 @@ static void miband_class_init(ObjectClass *oc, void *data)
                                   miband_get_firmware_config_sha256, NULL);
     object_class_property_add_str(oc, "package-config-sha256",
                                   miband_get_package_config_sha256, NULL);
+    object_class_property_add(oc, "bmi270-cs-gpio", "uint32",
+                              miband_get_bmi270_cs_gpio,
+                              miband_set_bmi270_cs_gpio, NULL, NULL);
+    object_class_property_add(oc, "bmi270-irq-gpio", "uint32",
+                              miband_get_bmi270_cs_gpio,
+                              miband_set_bmi270_cs_gpio, NULL, GINT_TO_POINTER(1));
+    object_class_property_add(oc, "imu-cs-gpio", "uint32",
+                              miband_get_bmi270_cs_gpio,
+                              miband_set_bmi270_cs_gpio, NULL, NULL);
+    object_class_property_add(oc, "imu-irq-gpio", "uint32",
+                              miband_get_bmi270_cs_gpio,
+                              miband_set_bmi270_cs_gpio, NULL, GINT_TO_POINTER(1));
+    object_class_property_add_str(oc, "imu-model", NULL, miband_set_imu_model);
+    object_class_property_add_str(oc, "imu-motion", NULL, miband_set_imu_motion);
     object_class_property_add(oc, "boot-sp", "uint32",
                               miband_get_boot_vector, miband_set_boot_vector, NULL, NULL);
     object_class_property_add(oc, "boot-pc", "uint32",
@@ -2398,6 +2481,7 @@ static void miband_instance_init(Object *obj)
     miband_select_board(s, &miband_boards[0]);
     miband_set_firmware_profile(obj, MIBAND_DEFAULT_FIRMWARE_ID, &error_fatal);
     s->firmware_selected = false;
+    s->bmi270_cs_gpio = s->bmi270_irq_gpio = UINT32_MAX;
     s->boot_sp = MIBAND_DEFAULT_BOOT_SP;
     s->boot_pc = MIBAND_DEFAULT_BOOT_PC;
 }

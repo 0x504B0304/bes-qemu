@@ -54,6 +54,9 @@ struct Best1700GpioState {
 };
 
 void best1700_gpio_set_input(Best1700GpioState *s, unsigned pin, bool high);
+uint32_t best1700_gpio_pending_sources(Best1700GpioState *s, unsigned bank);
+void best1700_gpio_set_common_enable(Best1700GpioState *s, unsigned bank,
+                                     uint32_t mask);
 void best1700_gpio_reset(Best1700GpioState *s);
 
 #endif
