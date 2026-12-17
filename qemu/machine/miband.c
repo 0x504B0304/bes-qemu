@@ -214,6 +214,7 @@ struct MiBandMachineState {
     uint32_t ap_midr;
     char *bt_backend;
     bool bt_synthetic_peer_passive;
+    bool bt_fc32_status_only;
     bool bt_rx_flow_control;
     uint32_t bt_serial_tx_rate;
     char *resource_image;
@@ -821,6 +822,7 @@ static void miband_init(MachineState *machine)
     miband_bt_set_mass_slice_length(&s->bt, s->firmware->mass_slice_length);
     miband_bt_set_backend(&s->bt, s->bt_backend);
     miband_bt_set_synthetic_peer_passive(&s->bt, s->bt_synthetic_peer_passive);
+    s->bt.fc32_status_only = s->bt_fc32_status_only;
     if (s->flash_storage.store) {
         miband_bt_set_mass_commit(&s->bt, miband_install_catalog_commit,
                                   &s->flash_storage.installs);
@@ -1423,6 +1425,25 @@ static void miband_set_bt_synthetic_peer_passive(Object *obj, Visitor *v,
         return;
     }
     s->bt_synthetic_peer_passive = value;
+}
+
+/* Band 10 Pro 4.103 advances its controller-ready check only on a
+ * four-byte SET_BD_ADDR completion (status only), as Q65 does. */
+static bool miband_get_bt_fc32_status_only(Object *obj, Error **errp)
+{
+    return MIBAND_MACHINE(obj)->bt_fc32_status_only;
+}
+
+static void miband_set_bt_fc32_status_only(Object *obj, bool value,
+                                           Error **errp)
+{
+    MiBandMachineState *s = MIBAND_MACHINE(obj);
+
+    if (s->bt.as) {
+        error_setg(errp, "bt-fc32-status-only is startup-only");
+        return;
+    }
+    s->bt_fc32_status_only = value;
 }
 
 static char *miband_get_bt_synthetic_inject(Object *obj, Error **errp)
@@ -2395,6 +2416,9 @@ static void miband_class_init(ObjectClass *oc, void *data)
                               miband_get_bt_synthetic_peer_passive,
                               miband_set_bt_synthetic_peer_passive,
                               NULL, NULL);
+    object_class_property_add_bool(oc, "bt-fc32-status-only",
+                                   miband_get_bt_fc32_status_only,
+                                   miband_set_bt_fc32_status_only);
     object_class_property_add_str(oc, "bt-synthetic-inject",
                                   miband_get_bt_synthetic_inject,
                                   miband_set_bt_synthetic_inject);

@@ -9,6 +9,7 @@
 
 #define GPDMA_CH0_BASE 0x40130100
 #define GPDMA_CH7_BASE 0x401301e0
+#define GPDMA_CH_STRIDE 0x20
 #define GPDMA_BASE     0x40130000
 #define GPDMA_IRQ_TC   0x04
 #define GPDMA_TC_CLEAR 0x08
@@ -265,17 +266,31 @@ static uint32_t *miband_dma_reg(MiBandDma *dma, hwaddr address)
         default: return NULL;
         }
     }
-    if (address < GPDMA_CH0_BASE || address >= GPDMA_CH0_BASE + 0x14) {
+    if (address < GPDMA_CH0_BASE || address >= GPDMA_CH7_BASE) {
         return NULL;
     }
-    switch (address - GPDMA_CH0_BASE) {
-    case 0x00: return &dma->src;
-    case 0x04: return &dma->dst;
-    case 0x08: return &dma->link;
-    case 0x0c: return &dma->control;
-    case 0x10: return &dma->config;
+    unsigned channel = (address - GPDMA_CH0_BASE) / GPDMA_CH_STRIDE;
+    switch ((address - GPDMA_CH0_BASE) % GPDMA_CH_STRIDE) {
+    case 0x00: return &dma->ch[channel].src;
+    case 0x04: return &dma->ch[channel].dst;
+    case 0x08: return &dma->ch[channel].link;
+    case 0x0c: return &dma->ch[channel].control;
+    case 0x10: return &dma->ch[channel].config;
     default: return NULL;
     }
+}
+
+/* The enabled general channel bound to the NAND FIFO in the given
+ * direction.  Firmware 3.x uses channel 0; 4.x allocates channel 1. */
+static int miband_dma_nand_channel(MiBandDma *dma, bool rx)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(dma->ch); i++) {
+        if ((dma->ch[i].config & GPDMA_CH_ENABLE) &&
+            (rx ? dma->ch[i].src : dma->ch[i].dst) == NAND_RX_FIFO) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 bool miband_dma_read(MiBandDma *dma, hwaddr address, unsigned size,
@@ -359,38 +374,46 @@ bool miband_dma_write(MiBandDma *dma, hwaddr address, unsigned size,
 void miband_dma_flash_rx(void *opaque, MiBandFlash *flash)
 {
     MiBandDma *dma = opaque;
-    unsigned words = dma->control & 0xfff;
+    int channel = miband_dma_nand_channel(dma, true);
+    if (channel < 0) {
+        return;
+    }
+    unsigned words = dma->ch[channel].control & 0xfff;
     unsigned bytes = words * 4;
     MemTxResult result;
 
     const uint8_t *source = miband_flash_dma_source(flash, bytes);
-    if (!(dma->config & 1) || dma->src != NAND_RX_FIFO || !source) {
+    if (!source) {
         return;
     }
-    result = address_space_write(dma->as, dma->dst, MEMTXATTRS_UNSPECIFIED,
-                                 source, bytes);
+    result = address_space_write(dma->as, dma->ch[channel].dst,
+                                 MEMTXATTRS_UNSPECIFIED, source, bytes);
     if (result != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "miband NAND DMA failed dst=%08x bytes=%u\n",
-                      dma->dst, bytes);
+                      dma->ch[channel].dst, bytes);
     }
 }
 
 void miband_dma_flash_tx(void *opaque, MiBandFlash *flash)
 {
     MiBandDma *dma = opaque;
-    unsigned bytes = dma->control & 0xfff;
+    int channel = miband_dma_nand_channel(dma, false);
+    if (channel < 0) {
+        return;
+    }
+    unsigned bytes = dma->ch[channel].control & 0xfff;
     MemTxResult result;
 
     uint8_t *target = miband_flash_dma_target(flash, bytes);
-    if (!(dma->config & 1) || dma->dst != NAND_RX_FIFO || !target) {
+    if (!target) {
         return;
     }
-    result = address_space_read(dma->as, dma->src, MEMTXATTRS_UNSPECIFIED,
-                                target, bytes);
+    result = address_space_read(dma->as, dma->ch[channel].src,
+                                MEMTXATTRS_UNSPECIFIED, target, bytes);
     if (result != MEMTX_OK) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "miband NAND DMA source read failed src=%08x bytes=%u\n",
-                      dma->src, bytes);
+                      dma->ch[channel].src, bytes);
     }
 }

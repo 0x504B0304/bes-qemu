@@ -134,11 +134,16 @@ typedef struct MiBandDma {
     struct MiBandDmaAsync *async;
     AddressSpace *as;
     struct MiBandLcdc *lcdc;
-    uint32_t src;
-    uint32_t dst;
-    uint32_t link;
-    uint32_t control;
-    uint32_t config;
+    /* General-purpose GPDMA channels 0-6 (channel 7 is the display
+     * channel below).  Firmware allocates channels dynamically, so the
+     * NAND FIFO transfer may arrive on any of them. */
+    struct {
+        uint32_t src;
+        uint32_t dst;
+        uint32_t link;
+        uint32_t control;
+        uint32_t config;
+    } ch[7];
     uint32_t display_src;
     uint32_t display_dst;
     uint32_t display_link;
