@@ -1,9 +1,11 @@
 #include "qemu/osdep.h"
 #include "ui/console.h"
 #include "miband_display_bridge.h"
+#include "miband_display_stream.h"
 
 struct MiBandDisplayBridge {
     QemuConsole *console;
+    MiBandDisplayStream *stream;
     unsigned width, height;
     bool valid;
 };
@@ -36,6 +38,7 @@ MiBandDisplayBridge *miband_display_bridge_new(unsigned width, unsigned height)
      * active and browser clients remain connected to a black framebuffer.
      */
     console_select(qemu_console_get_index(bridge->console));
+    bridge->stream = miband_display_stream_new(bridge->console, width, height);
     return bridge;
 }
 
@@ -51,6 +54,7 @@ void miband_display_bridge_present(void *opaque, const uint8_t *pixels,
         bridge->valid = false;
         memset(surface_data(surface), 0, (size_t)surface_stride(surface) * height);
         dpy_gfx_update(bridge->console, 0, 0, width, height);
+        miband_display_stream_update(bridge->stream, 0, height);
         return;
     }
     if (surface_bits_per_pixel(surface) != 32) {
@@ -72,5 +76,6 @@ void miband_display_bridge_present(void *opaque, const uint8_t *pixels,
     bridge->valid = true;
     if (first < height) {
         dpy_gfx_update(bridge->console, 0, first, width, last - first + 1);
+        miband_display_stream_update(bridge->stream, first, last - first + 1);
     }
 }

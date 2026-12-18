@@ -183,6 +183,8 @@
     "qemu/board-devices/panel/dcs-compat/miband_panel_device.h",
     "qemu/bridges/display/miband_display_bridge.c",
     "qemu/bridges/display/miband_display_bridge.h",
+    "qemu/bridges/display/miband_display_stream.c",
+    "qemu/bridges/display/miband_display_stream.h",
     "qemu/board-devices/touch/cst9217/cst9217.c",
     "qemu/board-devices/haptics/aw86225/aw86225.c",
     "qemu/board-devices/haptics/sih6889/sih6889.c",
