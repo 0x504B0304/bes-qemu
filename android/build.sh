@@ -59,6 +59,14 @@ if [[ ! -f build.ninja ]]; then
   --extra-cflags="-I$prefix/include -ffile-prefix-map=$MIBAND_QEMU_SRC=. -ffile-prefix-map=$overlay=bes-qemu" \
   --extra-ldflags="-L$prefix/lib -Wl,-rpath-link,$prefix/lib -Wl,-z,max-page-size=16384 -Wl,-rpath,\$ORIGIN"
 fi
+# QEMU 8.2's configure writes werror=true for Git checkouts even with
+# --disable-werror, and a Meson reconfigure (new sources) reads it again.
+# The NDK's 32-bit and x86 headers define PAGE_MASK, which upstream
+# hw/block/nand.c redefines, so a reconfigured tree would stop there.
+if grep -q '^werror = true$' config-meson.cross; then
+ sed -i 's/^werror = true$/werror = false/' config-meson.cross
+ "$(sed -n 's/^MESON=//p' config-host.mak)" configure . -Dwerror=false
+fi
 ninja -j "${BES_BUILD_JOBS:-8}" qemu-system-arm
 python3 - "$overlay" "$build/qemu-system-arm" <<'PY'
 import hashlib,json,os,subprocess,sys
