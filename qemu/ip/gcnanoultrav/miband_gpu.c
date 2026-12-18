@@ -937,6 +937,14 @@ static inline uint32_t gpu_sample_source_fast(MiBandGpu *gpu,
 /* The captured firmware requests SRC_OVER and solid DST_IN. Texture image
  * MULTIPLY is separate from blend MULTIPLY: it modulates RGBA by a02 first.
  * In particular 10002102 must not fall through to a solid-colour path. */
+/* Rectangles without an image (mode bits 12-14 zero) fill with the A02
+ * pen colour: 10000102 is the captured SRC_OVER chart clear, 10000001 is
+ * vg_lite_clear (blend NONE), e.g. the S5 edge-swipe back hint layer. */
+static bool gpu_rect_solid_mode(uint32_t mode)
+{
+    return mode == 0x10000102 || (mode & ~0x80u) == 0x10000001;
+}
+
 static bool gpu_paint_state_supported(MiBandGpu *gpu, bool rectangle)
 {
     uint32_t mode = gpu->states[0xa00];
@@ -948,10 +956,13 @@ static bool gpu_paint_state_supported(MiBandGpu *gpu, bool rectangle)
         /* Bit 7 selects the command FIFO workaround, not pixel semantics.
          * NORMAL/MULTIPLY textures use the same pixel blend operations
          * as paths; NONE is used for offscreen filter intermediates. */
-        return mode == 0x10000102 || (mode & ~0x80u) == 0x10001101 ||
+        return gpu_rect_solid_mode(mode) ||
+               (mode & ~0x80u) == 0x10001101 ||
                (mode & ~0x80u) == 0x10001001 ||
                (mode & ~0x80u) == 0x10002101 ||
-               (mode == 0x00002181 &&
+               /* S5 settings > My Device submits the A8 mask with
+                * 00002101, the same blend as 00002181 without bit 7. */
+               ((mode & ~0x80u) == 0x00002101 &&
                 (gpu->states[0xa25] == 0x01000102 ||
                  gpu->states[0xa25] == 0x01010102));
     }
@@ -1935,7 +1946,7 @@ static bool gpu_blit_index8(MiBandGpu *gpu, const uint8_t *rectangle)
     gpu_dump_draw_inputs(gpu, rectangle, 8, true);
     /* Captured reference offscreen chart clear: solid rectangle, not a texture.
      * Source registers still contain the previous draw and must be ignored. */
-    if (gpu->states[0xa00] == 0x10000102) {
+    if (gpu_rect_solid_mode(gpu->states[0xa00])) {
         if (!gpu_paint_state_supported(gpu, true) || !tw || !th ||
             tw > 1024 || th > 1024 ||
             !miband_gpu_target_layout(target_format, ts, right, &target_stride)) {
