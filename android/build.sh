@@ -29,6 +29,8 @@ if [[ -f $BES_ANDROID_WORK/sysroot/dependency-lock.json ]] &&
 fi
 python3 "$overlay/android/dependencies.py" --arch "$termux" \
  --cache "${BES_ANDROID_CACHE:-$BES_ANDROID_WORK/packages/cache}" --sysroot "$BES_ANDROID_WORK/sysroot"
+# The arm64-only edit below is not part of the verified backport stack.
+python3 "$overlay/android/install_breakpoint_cache.py" --revert "$MIBAND_QEMU_SRC"
 python3 "$overlay/tools/integrate_qemu.py" "$MIBAND_QEMU_SRC"
 python3 "$overlay/android/install_coroutine.py" "$MIBAND_QEMU_SRC"
 if [[ $abi == arm64-v8a ]]; then

@@ -64,7 +64,32 @@ def install(qemu: Path) -> None:
         path.write_text(updated, encoding='utf-8', newline='\n')
 
 
+def revert(qemu: Path) -> None:
+    """Restore the upstream text so the backport stack can verify its files.
+
+    integrate_qemu.py accepts only exact upstream or exact backported bytes,
+    and the QEMU checkout is shared by every ABI build, so each build removes
+    this edit before integration. A checkout without it is left unchanged.
+    """
+    updates = {}
+    for relative, edits in EDITS.items():
+        path = qemu / relative
+        original = path.read_text(encoding='utf-8')
+        updated = original
+        for anchor, replacement in edits:
+            if replacement in updated:
+                if updated.count(replacement) != 1:
+                    raise ValueError(f'Unrecognized QEMU breakpoint edit in {relative}: {anchor.strip()}')
+                updated = updated.replace(replacement, anchor, 1)
+        if updated != original:
+            updates[path] = updated
+    for path, updated in updates.items():
+        path.write_text(updated, encoding='utf-8', newline='\n')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('qemu', type=Path)
-    install(parser.parse_args().qemu)
+    parser.add_argument('--revert', action='store_true', help='remove the edit instead of installing it')
+    arguments = parser.parse_args()
+    (revert if arguments.revert else install)(arguments.qemu)
