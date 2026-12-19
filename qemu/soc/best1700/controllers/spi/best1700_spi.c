@@ -172,6 +172,7 @@ static MemTxResult best1700_spi_read(void *opaque, hwaddr offset,
     case 0x88: break; /* Ordinary full-duplex mode. */
     case 0x28: *value = s->sample_max; break;
     case 0x2c: *value = s->sample_delay; break;
+    case 0x30: *value = s->reg30; break;
     default: return best1700_spi_unsupported(s, offset, false, 0);
     }
     return MEMTX_OK;
@@ -242,6 +243,12 @@ static MemTxResult best1700_spi_write(void *opaque, hwaddr offset,
         /* Sample phase does not change a constantly high disconnected pin. */
         s->sample_delay = value;
         break;
+    case 0x30:
+        if (value) {
+            return best1700_spi_unsupported(s, offset, true, value);
+        }
+        s->reg30 = 0;
+        break;
     default: return best1700_spi_unsupported(s, offset, true, value);
     }
     best1700_spi_schedule(s);
@@ -287,6 +294,7 @@ void best1700_spi_reset(Best1700Spi *s)
     timer_del(s->timer);
     s->cr0 = s->cr1 = s->prescale = 0;
     s->sample_max = s->sample_delay = 0;
+    s->reg30 = 0;
     s->tx_head = s->tx_count = s->rx_head = s->rx_count = 0;
     s->diagnostics = 0;
     s->active = false;

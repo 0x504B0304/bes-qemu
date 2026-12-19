@@ -214,6 +214,7 @@ typedef struct Best1700Core {
     MemoryRegion bth_memsc_cmu;
     MemoryRegion bth_i2c[BEST1700_I2C_COUNT];
     MemoryRegion bth_spi[2];
+    MemoryRegion bth_ppg_spi;
     MemoryRegion bth_timers[BEST1700_BTH_TIMING_COUNT];
     MemoryRegion shared_sys_ram[4];
     MemoryRegion sys_bth_ipc_bank[2];
@@ -358,6 +359,9 @@ struct Best1700MachineState {
     Best1700Cache bth_cache[2];
     Best1700BthTiming bth_timing;
     Best1700Spi bth_spi[2];
+    /* OS4 sensor firmware probes its PPG front end through a third SSP
+     * controller at 0x5000ec00 (HAL SPI id 2). No device is attached. */
+    Best1700Spi bth_ppg_spi;
     Best1700BthMemsc bth_memsc;
     bool bth_real_boot;
     bool cp_real_boot;
@@ -2319,6 +2323,11 @@ static void best1700_map_memory(Best1700MachineState *s, Best1700Core *core)
             memory_region_add_subregion_overlap(&core->space,
                 0x50010000 + i * 0x1000, &core->bth_spi[i], 2);
         }
+        g_snprintf(name, sizeof(name), "best1700.%s.bth-ppg-spi", core->name);
+        memory_region_init_alias(&core->bth_ppg_spi, OBJECT(s), name,
+            &s->bth_ppg_spi.iomem, 0, 0x100);
+        memory_region_add_subregion_overlap(&core->space, 0x5000ec00,
+                                              &core->bth_ppg_spi, 2);
         for (unsigned i = 0; i < BEST1700_BTH_TIMING_COUNT; i++) {
             g_snprintf(name, sizeof(name), "best1700.%s.bth-timer%u", core->name, i);
             memory_region_init_alias(&core->bth_timers[i], OBJECT(s), name,
@@ -2893,6 +2902,7 @@ static void best1700_reset(void *opaque)
         for (unsigned i = 0; i < G_N_ELEMENTS(s->bth_spi); i++) {
             best1700_spi_reset(&s->bth_spi[i]);
         }
+        best1700_spi_reset(&s->bth_ppg_spi);
         if (s->s5_motion || s->s5_crown) {
             best1700_gpio_reset(&s->sensor_gpio);
         }
@@ -3868,6 +3878,10 @@ static void best1700_init(MachineState *machine)
             g_autofree char *bus = g_strdup_printf("best1700-bth-spi%u", i);
             best1700_spi_expose_bus(&s->bth_spi[i], DEVICE(&s->core[0].cpu), bus);
         }
+        best1700_spi_init(&s->bth_ppg_spi, OBJECT(s), "best1700.bth-ppg-spi",
+                           BEST1700_FAST_TIMER_HZ * 4);
+        best1700_spi_expose_bus(&s->bth_ppg_spi, DEVICE(&s->core[0].cpu),
+                                "best1700-bth-ppg-spi");
         best1700_bth_timing_set_spi_clock_callback(&s->bth_timing,
             BEST1700_FAST_TIMER_HZ * 4, best1700_bth_spi_clock, s);
         for (unsigned i = 0; i < G_N_ELEMENTS(s->bth_cache); i++) {
@@ -4500,6 +4514,9 @@ static void best1700_instance_finalize(Object *obj)
         if (s->bth_spi[i].timer) {
             best1700_spi_destroy(&s->bth_spi[i]);
         }
+    }
+    if (s->bth_ppg_spi.timer) {
+        best1700_spi_destroy(&s->bth_ppg_spi);
     }
     if (s->bth_real_boot) {
         best1700_bth_power_destroy(&s->bth_power);

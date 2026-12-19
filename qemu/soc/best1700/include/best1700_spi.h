@@ -23,6 +23,9 @@ typedef struct Best1700Spi {
     uint32_t prescale;
     uint32_t sample_max;
     uint32_t sample_delay;
+    /* +0x30, written 0 by the OS4 HAL before each receive; meaning not
+     * established, so only the cleared value is accepted. */
+    uint32_t reg30;
     unsigned fifo_depth;
     uint32_t tx[BEST1700_SPI_MODEL_MAX_FIFO_DEPTH];
     uint32_t rx[BEST1700_SPI_MODEL_MAX_FIFO_DEPTH];
