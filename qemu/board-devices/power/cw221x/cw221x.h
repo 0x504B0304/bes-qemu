@@ -15,6 +15,10 @@ struct Cw221xState {
     uint32_t voltage_mv;
     uint32_t capacity_pct;
     int32_t temperature_decic;
+    uint32_t soc_init_ms;
+    /* QEMU_CLOCK_VIRTUAL time from which the first SOC estimate is available;
+     * INT64_MAX while no estimate exists (reset, or restart before active). */
+    int64_t soc_ready_ns;
 };
 
 #endif

@@ -12,6 +12,7 @@ from tests.test_best1700_peripherals_qtest import QtestMachine
 I2C0 = I2C_BASES[0]
 GAUGE = 0x64
 CHARGER = 0x6b
+SOC_INIT_NS = 500_000_000  # cw221x default soc-init-ms
 
 
 @unittest.skipUnless(os.environ.get('MIBAND_BEST1700_QEMU'),
@@ -62,8 +63,19 @@ class SystemPowerQtest(I2cTestCase):
         self.assertEqual(self.read_registers(GAUGE, 0xa7), b'\x00')
         self.write_registers(GAUGE, 8, [0x30])
         self.write_registers(GAUGE, 8, [0])
-        self.assertEqual(self.read_registers(GAUGE, 0xa7), b'\x0c')
+        self.finish_soc_estimate()
         return bytes(profile)
+
+    def finish_soc_estimate(self):
+        # Right after restart+active the ADC reports voltage but the first SOC
+        # estimate is pending: SOC reads FFFFh and IC_STATE lacks the ready mark.
+        self.assertEqual(self.read_registers(GAUGE, 0xa7), b'\x00')
+        self.assertEqual(self.read_registers(GAUGE, 4, 2), b'\xff\xff')
+        self.assertNotEqual(self.read_registers(GAUGE, 2, 2), b'\x00\x00')
+        self.machine.step(SOC_INIT_NS - 1_000_000)
+        self.assertEqual(self.read_registers(GAUGE, 0xa7), b'\x00')
+        self.machine.step(1_000_000)
+        self.assertEqual(self.read_registers(GAUGE, 0xa7), b'\x0c')
 
     def test_gauge_uploads_guest_profile_before_becoming_ready(self):
         self.assertEqual(self.read_registers(GAUGE, 8), b'\xf0')
@@ -121,8 +133,33 @@ class SystemPowerQtest(I2cTestCase):
         for device in (GAUGE, CHARGER):
             self.write_registers(device, 0xf8, [0x66], accepted=False)
             self.assertEqual(self.read_registers(device, 0xf8), b'\xff')
-        # No exact CW221X identity has been established from this firmware.
-        self.assertEqual(self.read_registers(GAUGE, 0), b'\xff')
+        # CW2217/CW2218 chip ID, checked by the OS4 cw2218 driver.
+        self.assertEqual(self.read_registers(GAUGE, 0), b'\xa0')
+        self.assertEqual(self.read_registers(GAUGE, 0xab), b'\xff')
+
+    def test_newer_driver_order_activates_before_update_flag(self):
+        # OS4 cw2218 ordering: sleep, profile, restart+active, wait for the
+        # SOC estimate, and only then GPIO/alert/temperature thresholds.
+        self.assertEqual(self.read_registers(GAUGE, 0), b'\xa0')
+        self.assertEqual(self.read_registers(GAUGE, 0x0c, 2), b'\xff\xff')
+        self.write_registers(GAUGE, 8, [0x30])
+        self.write_registers(GAUGE, 8, [0xf0])
+        self.write_registers(GAUGE, 0x10, bytes(range(80)))
+        self.write_registers(GAUGE, 8, [0x30])
+        self.write_registers(GAUGE, 8, [0])
+        self.finish_soc_estimate()
+        self.assertEqual(int.from_bytes(self.read_registers(GAUGE, 4, 2), 'big') // 256, 73)
+        for register, value in ((0x0a, 0x70), (0x0b, 0xff), (0x0c, 0xc4), (0x0d, 0x2c)):
+            self.write_registers(GAUGE, register, [value])
+        self.assertEqual(self.read_registers(GAUGE, 0x0a, 4), b'\x70\xff\xc4\x2c')
+        self.assertEqual(self.read_registers(GAUGE, 0x10, 80), bytes(range(80)))
+        # Sleep and wake without restart keeps the estimate; restart redoes it.
+        self.write_registers(GAUGE, 8, [0xf0])
+        self.write_registers(GAUGE, 8, [0])
+        self.assertEqual(self.read_registers(GAUGE, 0xa7), b'\x0c')
+        self.write_registers(GAUGE, 8, [0x30])
+        self.write_registers(GAUGE, 8, [0])
+        self.finish_soc_estimate()
 
     def test_host_battery_update_reaches_i2c_and_preserves_guest_control(self):
         self.activate_gauge()

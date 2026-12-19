@@ -3,6 +3,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -11,14 +12,30 @@
 #define CW_MODE 0x08
 #define CW_GPIO_CONFIG 0x0a
 #define CW_SOC_ALERT 0x0b
+#define CW_TEMP_MAX 0x0c
+#define CW_TEMP_MIN 0x0d
 #define CW_PROFILE_START 0x10
 #define CW_PROFILE_END 0x5f
 #define CW_IC_STATE 0xa7
 #define CW_READY 0x0c
+#define CW_MODE_ACTIVE 0x00
+#define CW_MODE_RESTART 0x30
 
-static bool cw221x_ready(Cw221xState *s)
+/* Conversion runs whenever the gauge is active. The SOC_ALERT update flag is
+ * only a host-owned marker that a profile was written; it does not gate the
+ * ADC (the newer driver writes it only after the gauge is already running). */
+static bool cw221x_active(Cw221xState *s)
 {
-    return s->regs[CW_MODE] == 0 && (s->regs[CW_SOC_ALERT] & 0x80);
+    return s->regs[CW_MODE] == CW_MODE_ACTIVE;
+}
+
+/* After a restart the first SOC estimate takes soc-init-ms of virtual time.
+ * Meanwhile the voltage ADC already reports, SOC reads FFh and IC_STATE lacks
+ * the ready mark. */
+static bool cw221x_estimating(Cw221xState *s)
+{
+    return cw221x_active(s) &&
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->soc_ready_ns;
 }
 
 static int cw221x_event(I2CSlave *dev, enum i2c_event event)
@@ -46,10 +63,18 @@ static int cw221x_send(I2CSlave *dev, uint8_t data)
             qemu_log_mask(LOG_UNIMP, "cw221x: unmodeled mode 0x%02x\n", data);
             return -1;
         }
+        if (data == CW_MODE_RESTART) {
+            s->soc_ready_ns = INT64_MAX; /* restart discards the estimate */
+        } else if (data == CW_MODE_ACTIVE && s->soc_ready_ns == INT64_MAX) {
+            s->soc_ready_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                              (int64_t)s->soc_init_ms * SCALE_MS;
+        }
         s->regs[reg] = data;
         return 0;
     case CW_GPIO_CONFIG:
     case CW_SOC_ALERT:
+    case CW_TEMP_MAX: /* Alert thresholds; alert pin/IRQ is not modeled. */
+    case CW_TEMP_MIN:
     case CW_PROFILE_START ... CW_PROFILE_END:
         s->regs[reg] = data;
         return 0;
@@ -67,11 +92,17 @@ static uint8_t cw221x_recv(I2CSlave *dev)
 {
     Cw221xState *s = CW221X(dev);
     uint8_t reg = s->pointer++;
-    bool ready = cw221x_ready(s);
-    uint16_t voltage = ready ? s->voltage_mv * 16 / 5 : 0;
-    uint16_t soc = ready ? s->capacity_pct * 256 : 0;
+    bool active = cw221x_active(s);
+    bool estimating = cw221x_estimating(s);
+    uint16_t voltage = active ? s->voltage_mv * 16 / 5 : 0;
+    uint16_t soc = !active ? 0 : estimating ? 0xffff : s->capacity_pct * 256;
 
     switch (reg) {
+    case 0x00:
+        /* CHIP_ID. CW2217/CW2218 report A0h; OS4 firmware rejects the gauge
+         * on mismatch. The 3.x driver only prints it, and its shipmode path
+         * only distinguishes B1h (OM70X0X) from anything else. */
+        return 0xa0;
     case 0x02:
         return voltage >> 8;
     case 0x03:
@@ -87,6 +118,8 @@ static uint8_t cw221x_recv(I2CSlave *dev)
     case CW_MODE:
     case CW_GPIO_CONFIG:
     case CW_SOC_ALERT:
+    case CW_TEMP_MAX:
+    case CW_TEMP_MIN:
     case CW_PROFILE_START ... CW_PROFILE_END:
         return s->regs[reg];
     case 0xa4:
@@ -95,7 +128,7 @@ static uint8_t cw221x_recv(I2CSlave *dev)
         /* Cycle count and SOH are retained in the guest-written profile. */
         return s->regs[0x50 + reg - 0xa4];
     case CW_IC_STATE:
-        return ready ? CW_READY : 0;
+        return active && !estimating ? CW_READY : 0;
     default:
         /* The firmware does not validate its diagnostic ID/version reads.
          * Leave these explicitly unknown instead of inventing a silicon ID. */
@@ -113,6 +146,11 @@ static void cw221x_reset(DeviceState *dev)
      * own battery profile. This is not a physical power-on register table. */
     s->regs[CW_MODE] = 0xf0;
     s->regs[0x52] = 100;
+    /* Threshold power-on values are not established; FFh is what the earlier
+     * model returned for these then-unimplemented reads. */
+    s->regs[CW_TEMP_MAX] = 0xff;
+    s->regs[CW_TEMP_MIN] = 0xff;
+    s->soc_ready_ns = INT64_MAX;
     s->pointer = 0;
     s->selected = false;
 }
@@ -126,25 +164,58 @@ static void cw221x_realize(DeviceState *dev, Error **errp)
         s->temperature_decic % 5) {
         error_setg(errp, "cw221x: invalid battery scenario (mV, percent, 0.1 C)");
     }
+    if (s->soc_init_ms == 0 || s->soc_init_ms > 4000) {
+        error_setg(errp, "cw221x: soc-init-ms must be 1..4000");
+    }
 }
 
 static Property cw221x_properties[] = {
     DEFINE_PROP_UINT32("voltage-mv", Cw221xState, voltage_mv, 4000),
     DEFINE_PROP_UINT32("capacity-pct", Cw221xState, capacity_pct, 75),
     DEFINE_PROP_INT32("temperature-decic", Cw221xState, temperature_decic, 250),
+    DEFINE_PROP_UINT32("soc-init-ms", Cw221xState, soc_init_ms, 500),
     DEFINE_PROP_END_OF_LIST(),
+};
+
+/* Streams without this subsection come from before the estimate latency was
+ * modeled, or were saved once the estimate was available: treat as ready. */
+static int cw221x_pre_load(void *opaque)
+{
+    CW221X(opaque)->soc_ready_ns = 0;
+    return 0;
+}
+
+static bool cw221x_soc_init_needed(void *opaque)
+{
+    return CW221X(opaque)->soc_ready_ns > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static const VMStateDescription vmstate_cw221x_soc_init = {
+    .name = "cw221x/soc-init",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cw221x_soc_init_needed,
+    .fields = (VMStateField[]) {
+        VMSTATE_INT64(soc_ready_ns, Cw221xState),
+        VMSTATE_END_OF_LIST()
+    },
 };
 
 static const VMStateDescription vmstate_cw221x = {
     .name = "cw221x",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = cw221x_pre_load,
     .fields = (VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, Cw221xState),
         VMSTATE_UINT8_ARRAY(regs, Cw221xState, 256),
         VMSTATE_UINT8(pointer, Cw221xState),
         VMSTATE_BOOL(selected, Cw221xState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * []) {
+        &vmstate_cw221x_soc_init,
+        NULL
     },
 };
 
