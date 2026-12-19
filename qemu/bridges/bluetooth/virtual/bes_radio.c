@@ -3,6 +3,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "chardev/char.h"
+#include "qapi/qapi-types-char.h"
 #include "bes_btss_int.h"
 
 static void deliver(void *opaque)
@@ -30,12 +31,47 @@ static void disconnect_peer(Object *obj, bool value, Error **errp)
     }
 }
 
-BesBtssState *bes_radio_new(const char *addr, MiBandHciBridgeCallbacks callbacks)
+static Chardev *listener_new(const char *host, unsigned port)
+{
+    Error *err = NULL;
+    ChardevBackend *backend = g_new0(ChardevBackend, 1);
+    ChardevSocket *sock = g_new0(ChardevSocket, 1);
+    SocketAddressLegacy *addr = g_new0(SocketAddressLegacy, 1);
+    InetSocketAddress *inet = g_new0(InetSocketAddress, 1);
+    Chardev *chr;
+
+    /* QAPI form: the legacy "tcp:" string cannot carry an IPv6 host. */
+    inet->host = g_strdup(host ? host : "127.0.0.1");
+    inet->port = g_strdup_printf("%u", host ? port : 0);
+    inet->has_numeric = inet->numeric = true;
+    addr->type = SOCKET_ADDRESS_TYPE_INET;
+    addr->u.inet.data = inet;
+    sock->addr = addr;
+    sock->has_server = sock->server = true;
+    sock->has_wait = true;
+    sock->has_nodelay = sock->nodelay = true;
+    backend->type = CHARDEV_BACKEND_KIND_SOCKET;
+    backend->u.socket.data = sock;
+    chr = qemu_chardev_new("bes-virtual-h4", TYPE_CHARDEV_SOCKET, backend,
+                           NULL, &err);
+    qapi_free_ChardevBackend(backend);
+    if (!chr) {
+        error_prepend(&err, "virtual H4 listener %s%s%s:%u: ",
+                      host && strchr(host, ':') ? "[" : "",
+                      host ? host : "127.0.0.1",
+                      host && strchr(host, ':') ? "]" : "", host ? port : 0);
+        error_report_err(err);
+    }
+    return chr;
+}
+
+BesBtssState *bes_radio_new(const char *addr, const char *listen_host,
+                            unsigned listen_port,
+                            MiBandHciBridgeCallbacks callbacks)
 {
     BesBtssState *s;
     Error *err = NULL;
-    Chardev *chr = qemu_chr_new("bes-virtual-h4",
-        "tcp:127.0.0.1:0,server=on,wait=off,nodelay=on", NULL);
+    Chardev *chr = listener_new(listen_host, listen_port);
 
     if (!chr) {
         return NULL;

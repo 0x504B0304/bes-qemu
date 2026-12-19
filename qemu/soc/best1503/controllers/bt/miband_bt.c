@@ -2039,7 +2039,9 @@ void miband_bt_set_backend(MiBandBt *bt, const char *backend)
         opened = miband_hci_bridge_open_host(bt->bridge, config.device);
         break;
     case MIBAND_HCI_VIRTUAL:
-        opened = miband_hci_bridge_open_virtual(bt->bridge, config.path);
+        opened = miband_hci_bridge_open_virtual(bt->bridge, config.path,
+                                                config.listen_host,
+                                                config.listen_port);
         bt->serial_active = opened;
         bt->synthetic_peer_passive = false;
         break;

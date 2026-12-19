@@ -15,7 +15,8 @@ typedef enum MiBandHciBackendKind {
 typedef struct MiBandHciBackendConfig {
     MiBandHciBackendKind kind;
     char *path;
-    unsigned baud, device;
+    char *listen_host; /* virtual H4 numeric listen host; NULL = loopback */
+    unsigned baud, device, listen_port;
     bool dual_mode;
 } MiBandHciBackendConfig;
 

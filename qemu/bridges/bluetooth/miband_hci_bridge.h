@@ -16,7 +16,8 @@ void miband_hci_bridge_close(MiBandHciBridge *bridge);
 void miband_hci_bridge_free(MiBandHciBridge *bridge);
 bool miband_hci_bridge_open_serial(MiBandHciBridge *bridge, const char *path, unsigned baud);
 bool miband_hci_bridge_open_host(MiBandHciBridge *bridge, unsigned dev);
-bool miband_hci_bridge_open_virtual(MiBandHciBridge *bridge, const char *addr);
+bool miband_hci_bridge_open_virtual(MiBandHciBridge *bridge, const char *addr,
+                                    const char *listen_host, unsigned listen_port);
 bool miband_hci_bridge_open_proxy(MiBandHciBridge *bridge, const char *endpoint);
 bool miband_hci_bridge_is_virtual(const MiBandHciBridge *bridge);
 void miband_hci_bridge_resume_virtual(MiBandHciBridge *bridge);

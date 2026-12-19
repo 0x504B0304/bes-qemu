@@ -287,7 +287,8 @@ Best1700HciRouter *best1700_hci_router_new(Object *owner, AddressSpace *cp,
     });
     miband_hci_bridge_set_strict_rx(s->bridge, true);
     bool opened = config.kind == MIBAND_HCI_VIRTUAL ?
-        miband_hci_bridge_open_virtual(s->bridge, config.path) :
+        miband_hci_bridge_open_virtual(s->bridge, config.path,
+                                       config.listen_host, config.listen_port) :
         miband_hci_bridge_open_proxy(s->bridge, config.path);
     miband_hci_backend_clear(&config);
     if (!opened) {

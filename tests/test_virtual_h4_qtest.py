@@ -162,3 +162,57 @@ class VirtualH4Tests(unittest.TestCase):
         self.stream.close()
         self.sock.close()
         self.assertEqual(self.band()[1], 5)
+
+
+@unittest.skipUnless(os.environ.get('MIBAND_BEST1700_QEMU'), 'native QEMU required')
+class ListenAddressTests(unittest.TestCase):
+    MAC = '02:11:22:33:44:55'
+
+    def machine(self, suffix):
+        q = QtestMachine(os.environ['MIBAND_BEST1700_QEMU'],
+            machine_options=(',cp-real-boot=on,bth-real-boot=on,btc-real-boot=on'
+                ',bt-mailbox=68004000:68018000:fc77:1001,bt-backend=virtual-h4:'
+                + self.MAC + suffix), extra_args=['-smp', '4', '-S'])
+        self.addCleanup(q.close)
+        return q, q.qmp('qom-get', {'path': PATH, 'property': 'addr'})
+
+    def reset(self, family, addr):
+        with socket.socket(family) as sock:
+            sock.settimeout(3)
+            sock.connect(addr)
+            sock.sendall(bytes.fromhex('01030c00'))
+            self.assertEqual(sock.recv(7), bytes.fromhex('040e0401030c00'))
+
+    def free_port(self):
+        with socket.socket() as reservation:
+            reservation.bind(('127.0.0.1', 0))
+            return reservation.getsockname()[1]
+
+    def test_wildcard_with_fixed_port(self):
+        port = self.free_port()
+        _, addr = self.machine(f'@0.0.0.0:{port}')
+        self.assertEqual((addr['host'], addr['port']), ('0.0.0.0', str(port)))
+        self.reset(socket.AF_INET, ('127.0.0.1', port))
+
+    def test_ipv6_with_assigned_port(self):
+        if not socket.has_ipv6:
+            self.skipTest('no IPv6')
+        _, addr = self.machine('@[::1]:0')
+        self.assertEqual(addr['host'], '::1')
+        self.assertGreater(int(addr['port']), 0)
+        self.reset(socket.AF_INET6, ('::1', int(addr['port'])))
+
+    def test_port_in_use_fails_startup(self):
+        with socket.socket() as taken:
+            taken.bind(('127.0.0.1', 0))
+            taken.listen()
+            with self.assertRaisesRegex(RuntimeError, 'virtual H4 listener 127.0.0.1:'):
+                self.machine(f'@127.0.0.1:{taken.getsockname()[1]}')
+
+    def test_rejects_invalid_listen_addresses(self):
+        for suffix in ('@', '@localhost:1', '@0.0.0.0', '@0.0.0.0:', '@0.0.0.0:65536',
+                       '@0.0.0.0:01', '@0.0.0.0:0x10', '@::1:5', '@[1.2.3.4]:5',
+                       '@[::1]5', '@[fe80::1%1]:5', '@1.2.3.4:x', '@1.2.3:5'):
+            with self.subTest(suffix=suffix), \
+                    self.assertRaisesRegex(RuntimeError, 'invalid virtual H4 listen address'):
+                self.machine(suffix)

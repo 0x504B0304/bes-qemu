@@ -20,6 +20,30 @@ static bool backend_number(const char *text, unsigned maximum, unsigned *out)
     return true;
 }
 
+/* "<ipv4>:<port>" or "[<ipv6>]:<port>"; numeric hosts only, port 0 = any. */
+static bool virtual_listen(const char *text, MiBandHciBackendConfig *config)
+{
+    const char *colon = strrchr(text, ':');
+    g_autofree char *host = NULL;
+    bool bracketed = text[0] == '[';
+
+    if (!colon || !backend_number(colon + 1, 65535, &config->listen_port) ||
+        (colon[1] == '0' && colon[2])) {
+        return false;
+    }
+    if (bracketed && (colon < text + 2 || colon[-1] != ']')) {
+        return false;
+    }
+    host = bracketed ? g_strndup(text + 1, colon - text - 2)
+                     : g_strndup(text, colon - text);
+    if (!!strchr(host, ':') != bracketed || strchr(host, '%') ||
+        !g_hostname_is_ip_address(host)) {
+        return false;
+    }
+    config->listen_host = g_steal_pointer(&host);
+    return true;
+}
+
 bool miband_hci_backend_parse(const char *spec, MiBandHciBackendConfig *config,
                               Error **errp)
 {
@@ -31,7 +55,8 @@ bool miband_hci_backend_parse(const char *spec, MiBandHciBackendConfig *config,
     }
     if (g_str_has_prefix(spec, "virtual-h4:")) {
         const char *addr = spec + strlen("virtual-h4:");
-        if (strlen(addr) != 17) {
+        const char *at = strchr(addr, '@');
+        if ((at ? at - addr : strlen(addr)) != 17) {
             error_setg(errp, "virtual H4 requires a device address");
             return false;
         }
@@ -41,9 +66,13 @@ bool miband_hci_backend_parse(const char *spec, MiBandHciBackendConfig *config,
                 return false;
             }
         }
+        if (at && !virtual_listen(at + 1, config)) {
+            error_setg(errp, "invalid virtual H4 listen address %s", at + 1);
+            return false;
+        }
         config->kind = MIBAND_HCI_VIRTUAL;
         config->dual_mode = true;
-        config->path = g_strdup(addr);
+        config->path = g_strndup(addr, 17);
         return true;
     }
     if (g_str_has_prefix(spec, "serial:") ||
@@ -101,4 +130,5 @@ bool miband_hci_backend_parse(const char *spec, MiBandHciBackendConfig *config,
 void miband_hci_backend_clear(MiBandHciBackendConfig *config)
 {
     g_clear_pointer(&config->path, g_free);
+    g_clear_pointer(&config->listen_host, g_free);
 }

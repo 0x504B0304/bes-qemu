@@ -287,10 +287,12 @@ static bool bridge_hex_field(const char *value, size_t length)
     return true;
 }
 
-bool miband_hci_bridge_open_virtual(MiBandHciBridge *bridge, const char *addr)
+bool miband_hci_bridge_open_virtual(MiBandHciBridge *bridge, const char *addr,
+                                    const char *listen_host, unsigned listen_port)
 {
     miband_hci_bridge_close(bridge);
-    bridge->radio = bes_radio_new(addr, bridge->callbacks);
+    bridge->radio = bes_radio_new(addr, listen_host, listen_port,
+                                  bridge->callbacks);
     bridge->host_active = bridge->radio != NULL;
     return bridge->host_active;
 }

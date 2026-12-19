@@ -170,7 +170,10 @@ void btss_link_host_reset(BesBtssState *s, int side);
 void btss_link_realize(BesBtssState *s, Error **errp);
 void btss_link_reset(BesBtssState *s);
 
-BesBtssState *bes_radio_new(const char *addr, MiBandHciBridgeCallbacks callbacks);
+/* listen_host: numeric host, or NULL for 127.0.0.1 with an OS-assigned port. */
+BesBtssState *bes_radio_new(const char *addr, const char *listen_host,
+                            unsigned listen_port,
+                            MiBandHciBridgeCallbacks callbacks);
 void bes_radio_free(BesBtssState *s);
 bool bes_radio_send(BesBtssState *s, const uint8_t *packet, unsigned size);
 unsigned bes_radio_recv(BesBtssState *s, uint8_t *packet);
