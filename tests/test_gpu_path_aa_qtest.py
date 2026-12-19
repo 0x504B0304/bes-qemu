@@ -291,9 +291,9 @@ def main():
         check("texture-coverage", command(payload([rect]), 3, 3, quality=1,
               matrix=(1, 0, .5, 0, 1, .5), pattern=True), medium, 3, 3,
               "Opaque constant BGRA source uses the same path coverage as solid paint.")
-        check("reject-unobserved-upper", command(payload([rect]), 3, 3,
-              quality=2), bytes(27), 3, 3,
-              "Unobserved quality 2 remains explicitly incomplete, preserving target.", complete=False)
+        check("fallback-upper", command(payload([rect]), 3, 3,
+              quality=2, matrix=(1, 0, .5, 0, 1, .5)), medium, 3, 3,
+              "Quality 2 (UPPER): VGLite fallback (qemu-miwear) renders states the local paths reject.")
         # Keep curve coverage independently testable without importing the
         # remote firmware captures. The oracle solves Bezier intersections;
         # it does not reproduce the C renderer's polygon subdivision.

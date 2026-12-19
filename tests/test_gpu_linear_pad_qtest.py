@@ -203,21 +203,25 @@ def main():
                       ("-rectangle" if rectangle else "-path"), rotated,2,2,submit(commands),
                       note="Fixed [blue,red;white,green], u=y/v=1-x; existing integer sampling phase unchanged.")
 
-        rejected = [
-            ("translucent-unsampled-texel", {"source": b"".join(COLORS[:2])+COLORS[2][:3]+b"\x80"}),
-            ("multiple-rows", {"source": b"".join(COLORS)*2, "sh":2}),
-            ("different-filter", {"source_format":0x01021107}),
-            ("nonzero-border-state", {"overrides":{0xA27:1}}),
-            ("nonfinite-affine", {"overrides":{0xA18:fp(float("nan"))}}),
-            ("projective-state", {"overrides":{0xA1E:fp(.125)}}),
-            ("undersized-stride", {"stride":8}),
+        cases = [
+            (True, "translucent-unsampled-texel", {"source": b"".join(COLORS[:2])+COLORS[2][:3]+b"\x80"}),
+            (True, "multiple-rows", {"source": b"".join(COLORS)*2, "sh":2}),
+            (True, "different-filter", {"source_format":0x01021107}),
+            (True, "nonzero-border-state", {"overrides":{0xA27:1}}),
+            (False, "nonfinite-affine", {"overrides":{0xA18:fp(float("nan"))}}),
+            (True, "projective-state", {"overrides":{0xA1E:fp(.125)}}),
+            (False, "undersized-stride", {"stride":8}),
         ]
-        for name, options in rejected:
+        for rendered, name, options in cases:
             options = dict(options)
             write(SOURCE_A, options.pop("source", b"".join(COLORS)))
             before = seed(1,1)
-            check("reject-"+name,before,1,1,submit(draw(1,1,**options)),complete=False,
-                  note="Outside the captured opaque single-row finite-affine format scope; target must be preserved.")
+            if rendered:
+                check("fallback-"+name,bytes((60,80,100)),1,1,submit(draw(1,1,**options)),
+                      note="VGLite fallback (qemu-miwear) renders states the local paths reject.")
+            else:
+                check("reject-"+name,before,1,1,submit(draw(1,1,**options)),complete=False,
+                      note="Invalid state: target must be preserved.")
 
         if args.synthetic_only:
             manifest['skipped_captured_replays'] = 1

@@ -96,6 +96,8 @@ bool miband_gpu_replay_commit_private(const MiBandGpuReplay *job,
         memcpy(dst + r->offset, src + r->offset, r->length);
     }
     memcpy(owner->states, job->gpu.states, sizeof(owner->states));
+    owner->clut_base = job->gpu.clut_base;
+    owner->kernel_written = job->gpu.kernel_written;
     owner->rendered = job->gpu.rendered;
     owner->path_rendered = job->gpu.path_rendered;
     return true;

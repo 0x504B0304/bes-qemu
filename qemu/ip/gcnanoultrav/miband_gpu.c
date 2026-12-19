@@ -1588,7 +1588,8 @@ static bool gpu_draw_path(MiBandGpu *gpu, const uint8_t *data, size_t length)
 
     gpu_dump_draw_inputs(gpu, data, length, false);
     if (!gpu_paint_state_supported(gpu, false)) {
-        qemu_log_mask(LOG_UNIMP,
+        /* The VGLite fallback handles these; keep the log bounded. */
+        if (gpu->acknowledged < 32) qemu_log_mask(LOG_UNIMP,
                       "miband GPU path rejected paint state "
                       "mode=%08x global_alpha=%08x source_format=%08x\n",
                       gpu->states[0xa00], gpu->states[0xad1],
@@ -2117,11 +2118,34 @@ static bool gpu_blit_index8(MiBandGpu *gpu, const uint8_t *rectangle)
     return true;
 }
 
+#include "miband_gpu_vglite.h"
+
+/* The local paths below implement the firmware states verified against
+ * captures; they validate everything before the first write. Anything they
+ * reject goes to the VGLite engine adapted from qemu-miwear, which covers
+ * the remaining blend modes, source formats, gradients and perspective.
+ * A state neither engine models is still rejected, never dropped. */
 static bool gpu_draw(MiBandGpu *gpu, const uint8_t *data, size_t length,
                      bool rectangle)
 {
-    return rectangle ? gpu_blit_index8(gpu, data) :
-                       gpu_draw_path(gpu, data, length);
+    bool local = rectangle ? gpu_blit_index8(gpu, data) :
+                             gpu_draw_path(gpu, data, length);
+    GpuDrawResult result;
+
+    if (local) {
+        return true;
+    }
+    result = gpu_vgl_draw(gpu, data, length, rectangle);
+    if (result != GPU_DRAW_RENDERED && gpu->acknowledged < 32) {
+        qemu_log_mask(LOG_UNIMP,
+                      "miband GPU VGLite fallback %s %s mode=%08x "
+                      "paint=%08x image=%08x target=%03x control=%08x\n",
+                      result == GPU_DRAW_SKIPPED ? "unsupported" : "invalid",
+                      rectangle ? "rect" : "path", gpu->states[0xa00],
+                      gpu->states[0xa24], gpu->states[0xa25],
+                      gpu->states[0xa10], gpu->states[0xa34]);
+    }
+    return result == GPU_DRAW_RENDERED;
 }
 
 static bool gpu_verify_enabled(void)
@@ -2216,8 +2240,15 @@ static bool gpu_run_stream(MiBandGpu *gpu, const uint8_t *commands,
                 return false;
             }
             for (i = 0; i < count; i++) {
-                gpu->states[reg + i] =
-                    ldl_le_p(commands + offset + 4 + i * 4);
+                unsigned r = reg + i;
+
+                if (r == 0xa98 || r == 0xa9c || r == 0xaa0 || r == 0xb00) {
+                    gpu->clut_base = r;
+                }
+                if (r == 0xad3 || r == 0xad5 || r == 0xad7) {
+                    gpu->kernel_written = true;
+                }
+                gpu->states[r] = ldl_le_p(commands + offset + 4 + i * 4);
             }
             offset += bytes;
         } else if (opcode == 4) {
@@ -2230,7 +2261,7 @@ static bool gpu_run_stream(MiBandGpu *gpu, const uint8_t *commands,
             if (units == 1) {
                 if (!(gpu_verify_enabled() ?
                       gpu_draw_verified(gpu, commands + offset + 8, 8, true) :
-                      gpu_blit_index8(gpu, commands + offset + 8))) {
+                      gpu_draw(gpu, commands + offset + 8, 8, true))) {
                     if (gpu->acknowledged < 32) qemu_log_mask(LOG_UNIMP,
                                   "miband GPU rejected rectangle at "
                                   "command offset %#zx\n", offset);
@@ -2240,8 +2271,8 @@ static bool gpu_run_stream(MiBandGpu *gpu, const uint8_t *commands,
             } else if (gpu_verify_enabled() ?
                        gpu_draw_verified(gpu, commands + offset + 8,
                                          (size_t)units * 8, false) :
-                       gpu_draw_path(gpu, commands + offset + 8,
-                                     (size_t)units * 8)) {
+                       gpu_draw(gpu, commands + offset + 8,
+                                (size_t)units * 8, false)) {
                 (*blits)++;
             } else {
                 (*paths)++;

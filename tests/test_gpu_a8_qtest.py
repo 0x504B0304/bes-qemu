@@ -68,11 +68,12 @@ try:
             premult = (color * coverage + 127) // 255
             expected.append((premult * 255 + background * (255-coverage) + 127) // 255)
     assert actual == expected, (actual.hex(), expected.hex())
-    # Unknown image mode must neither draw nor fabricate completion.
-    states[0xa00] = 0x6181
+    # An image mode neither engine models (5; RECOLOR 6 is handled by the
+    # VGLite fallback) must neither draw nor fabricate completion.
+    states[0xa00] = 0x5181
     assert submit() == 0
     assert bytes.fromhex(cmd(f'read {target:#x} 24').removeprefix('0x')) == actual
-    print('PASS A8 LINEAR coverage, row stride, COLOR border, MULTIPLY, strict completion')
+    print('PASS A8 LINEAR coverage, row stride, COLOR border, MULTIPLY, strict completion for unmodelled image mode')
 finally:
     q.terminate()
     try:

@@ -162,6 +162,13 @@ void best1700_ispi_init(Best1700Ispi *ispi)
     for (unsigned i = 0; i < ARRAY_SIZE(ispi->gpadc_values); i++) {
         ispi->gpadc_values[i] = 0x6e00;
     }
+    /* Channels 3 and 4 are the shell and internal board NTCs. The S5 OS4
+     * temperature monitor uses only the low 12 data bits: 0x6e00 reads as
+     * -36.2 C, an "NTC open circuit" fault that later powers the watch off
+     * (tag temp_rise). Measured through the guest: 0x400 = 23.1 C,
+     * 0x480 = 19.9 C, 0x600 = 11.3 C; 0x3b0 is about 25 C. */
+    ispi->gpadc_values[3] = 0x03b0;
+    ispi->gpadc_values[4] = 0x03b0;
 }
 
 void best1700_ispi_connect_endpoint(Best1700Ispi *ispi, unsigned chip_select,

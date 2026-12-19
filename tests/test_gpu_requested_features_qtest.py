@@ -263,9 +263,9 @@ def main():
         check('bilinear-transparent-border',bytes((85,80,75)),1,1,
               submit(draw(0x01020107,sw=1,sh=1,overrides={0xA18:fp(-.5),0xA19:fp(-.5)})))
         expected=seed()
-        check('reject-unobserved-color-border',expected,1,1,
+        check('fallback-color-border',bytes((70,50,30)),1,1,
               submit(draw(0x01000107,sw=1,sh=1,overrides={0xA18:fp(-2),0xA27:0xff46321e})),
-              complete=False,note='All captured a27 values are zero. Nonzero COLOR is outside validated scope and must be rejected explicitly.')
+              note='A27 stores ABGR border color; VGLite fallback (qemu-miwear) renders states the local paths reject.')
 
         # A zero-alpha tint and a second draw must preserve prior submissions.
         seed(2,1)
@@ -274,8 +274,9 @@ def main():
         second=draw(0x01000107,width=2,overrides={0xA00:0x10000102,0xA02:0xff28323c},clip=(1,0,1,1))
         check('accumulation-second',bytes((10,20,30,40,50,60)),2,1,submit(second))
 
-        # Unknown image/blend modes must not silently enter the solid branch.
-        for mode in [0x10003102,0x10000202]:
+        # Image mode 7 and blend 15 are modelled by neither engine; they must
+        # not silently enter the solid branch or complete.
+        for mode in [0x10007102,0x10000f02]:
             expected=seed()
             check(f'reject-mode-{mode:08x}',expected,1,1,
                   submit(draw(0x01000107,overrides={0xA00:mode})),complete=False)

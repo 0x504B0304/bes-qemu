@@ -207,6 +207,7 @@
     "qemu/ip/gcnanoultrav/miband_gpu_worker.c",
     "qemu/ip/gcnanoultrav/miband_gpu_worker.h",
     "qemu/ip/gcnanoultrav/miband_gpu_pixels.h",
+    "qemu/ip/gcnanoultrav/miband_gpu_vglite.h",
     "qemu/ip/gcnanoultrav/miband_gpu.h",
     "qemu/soc/best1700/include/best1700_memsc.h",
     "qemu/soc/best1700/controllers/memsc_best1700.c",

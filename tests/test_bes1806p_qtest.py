@@ -78,6 +78,9 @@ class PmuQtest(unittest.TestCase):
         self.write(0x4f, 0x20)
         self.assertEqual(self.read(0x52), 1)
         self.assertEqual(self.read(0x56), 0x6e00)
+        # Shell/internal NTCs (channels 3/4) read as room temperature.
+        self.assertEqual(self.read(0x59), 0x03b0)
+        self.assertEqual(self.read(0x5a), 0x03b0)
         self.write(0x52, 1)
         self.assertEqual(self.read(0x52), 1)
         self.write(0x4f, 0)

@@ -22,6 +22,15 @@ Unsupported commands or paths do not signal completion. No acknowledgement
 without rendering option is enabled, and no GPU-to-screen shortcut is used.
 Display output still requires the guest LCDC/panel transfer.
 
+Each DRAW first tries the local paths in `miband_gpu.c`, which cover the
+capture-verified states. A state they reject goes to `miband_gpu_vglite.h`,
+the VGLite engine adapted from qemu-miwear (GPL-2.0-or-later). It adds the
+remaining blend modes, source formats and filters, border colours, linear
+and radial gradients, perspective texture matrices and UPPER path quality.
+A state that neither engine models (for example global alpha `ad1`, image
+modes 4/5/7, blend modes above 10 other than 12) is still rejected, so the
+submission does not complete. Draws are never silently dropped.
+
 The renderer implements a subset of the command language, not a complete
 physical GPU. Synthetic qtests check identity, reset, scaled texture pixels,
 TCM/PSRAM aliases, buffer guards, interrupt masking and invalid submissions.

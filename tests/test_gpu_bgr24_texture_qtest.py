@@ -254,11 +254,18 @@ def main():
         initialize_target(w, h)
         result = submit(pattern(w, h, PSRAM_END - len(source)))
         verify("last-mapped-source-byte", source, w, h, result)
+        # Rejected by the local paths, rendered by the VGLite fallback.
+        for name, fmt, border, expected in (
+                ("fallback-linear", 0x21010100, 0, source),
+                ("fallback-rgb-order", 0x21000120, 0,
+                 b"".join(source[i:i+3][::-1] for i in range(0, len(source), 3))),
+                ("fallback-color-border", 0x21000100, 0xff123456, source)):
+            initialize_target(w, h)
+            result = submit(pattern(w, h, SOURCE_A, source_format=fmt, border_color=border,
+                                    offset_x=0, offset_y=0))
+            verify(name, expected, w, h, result, note="VGLite fallback (qemu-miwear) renders states the local paths reject.")
         rejected = [
-            ("unknown-filter", {"source_format": 0x21010100}),
-            ("unknown-rgb-order", {"source_format": 0x21000120}),
             ("unknown-layout", {"source_format": 0x61000100}),
-            ("unverified-border-color", {"border_color": 0xFF123456}),
             ("unaligned-register-stride", {"register_stride": 27}),
             ("undersized-register-stride", {"register_stride": 24}),
             ("source-crosses-map-end", {"source": PSRAM_END - len(source) + 1}),

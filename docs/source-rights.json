@@ -1791,6 +1791,26 @@
       "distribution_obligation": "Preserve upstream notices and complete corresponding source for the QEMU combination. GPL obligations do not establish missing contributor permission."
     },
     {
+      "path": "qemu/ip/gcnanoultrav/miband_gpu_vglite.h",
+      "sha256": "2b0d02ece79f89f08ea5a82f95fc96dc26f863d9d1bf87a9a9e34f384f18a92d",
+      "source_commit": "492a2fb92ba83d324858a5c85f732f268d4532fb",
+      "original_git_blob": "581f5c714a0c803ba17a63cbef1f6e38c7254437",
+      "original_sha256": "9181934b72184826a0a8ea58b289cd3d0b029405c2a20d7e961cc566900d794f",
+      "declared_license": [
+        "GPL-2.0-or-later"
+      ],
+      "notices": [
+        "Adapted from AstralSightStudios/qemu-miwear: hw/misc/vsi_vglite.c and include/hw/misc/vsi_vglite.h (blob 999c4b6fdd584fd04731a355f69bb96d410298bd).",
+        "This code is licensed under the GPL version 2 or later."
+      ],
+      "technical_independence": "qemu-combined-implementation-or-build-input",
+      "rights_status": "upstream-gpl-adaptation",
+      "independent_proprietary_use_basis": false,
+      "proprietary_release_approved": false,
+      "publish_source_for_review": true,
+      "distribution_obligation": "Preserve upstream notices and complete corresponding source for the QEMU combination."
+    },
+    {
       "path": "qemu/ip/gcnanoultrav/miband_gpu_worker.c",
       "sha256": "272c02a00ee324c3e349537d91dfa9b75711554ece5faf4a2f9eabc72e57c8c1",
       "source_commit": "2b6fa7f86bcb627195b5b68b74385d92c2a53bb2",

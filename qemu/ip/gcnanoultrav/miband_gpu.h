@@ -29,6 +29,10 @@ typedef struct MiBandGpu {
     unsigned intr_trace_events;
     unsigned rendered;
     unsigned path_rendered;
+    /* Last CLUT bank programmed and whether a Gaussian kernel was written;
+     * read by the VGLite fallback renderer. */
+    uint16_t clut_base;
+    bool kernel_written;
     bool ack_no_render;
     bool render_index8;
     /* VGLite MATH_PRECISION_FIX: texture matrix is in texels, not UV units. */

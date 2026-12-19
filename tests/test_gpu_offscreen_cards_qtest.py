@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """reference captured card operations: BGRA5551 offscreen and rectangle fades."""
 import argparse
-import select
+import queue
+import threading
 import struct
 import subprocess
 
@@ -18,10 +19,23 @@ q = subprocess.Popen([a.qemu, '-M',
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
 
 
+# Windows select() does not support pipes.
+replies = queue.Queue()
+
+
+def reader():
+    for line in q.stdout:
+        replies.put(line.strip())
+    replies.put('EOF')
+
+
+worker = threading.Thread(target=reader, daemon=True)
+worker.start()
+
+
 def cmd(s):
     q.stdin.write(s + '\n'); q.stdin.flush()
-    assert select.select([q.stdout], [], [], 10)[0], 'QTest timeout'
-    r = q.stdout.readline().strip()
+    r = replies.get(timeout=10)
     assert r.startswith('OK'), (s, r)
     return r[2:].strip()
 
