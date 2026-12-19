@@ -52,6 +52,22 @@ G_DEFINE_AUTOPTR_CLEANUP_FUNC(QObject, peer_object_unref)
 #define RPC_FRAME_HEADER 16
 #define RPC_FRAME_LIMIT 4096
 #define RPC_QUEUE_LIMIT (256 * 1024)
+/* 4.x (NuttX 12.7 BES framework) hal_rmt_ipc: each side publishes an array
+ * of per-channel ring states {u16 rd, u16 wr, u16, u16 count, u32 messages,
+ * u32 chan_cfg, u32 rsc_begin, u32 rsc_end} through its mailbox. Messages are
+ * {u32 reserved, u32 length, u32 data}; the receiver owns rd. The resource
+ * table gains a third offset word, moving vdev/vrings/config by four bytes. */
+#define RMT_V2_LAYOUT "rmt-ipc-v2"
+#define RMT_V2_CFG_SIZE 0x60
+#define RMT_V2_STATE_SIZE 0x18
+#define RMT_V2_MSG_SIZE 12
+#define RMT_V2_MSG_LIMIT 256
+#define RMT_V2_RSC_SIZE 0x108
+#define RMT_V2_RSC_SHIFT 4
+#define RMT_V2_RSC_VDEV 0x4c
+#define RMT_V2_RSC_CHANNEL 0xb9
+#define RMT_V2_RSC_VERSION 0xbc
+#define LOADER_HEADER_SIZE 0xc8
 
 #define CONFIG_NUMBERS(F) \
     F(mailbox_ap) F(mailbox_dsp) F(peer_config) F(peer_channels) \
@@ -86,7 +102,7 @@ struct Best1700Hifi4Endpoint {
     qemu_irq done_irq;
     QEMUTimer *timer;
     Hifi4Config cfg;
-    uint8_t config_template[CFG_SIZE];
+    uint8_t config_template[RMT_V2_CFG_SIZE];
     uint8_t *resource_template;
     uint32_t rsc;
     uint32_t pending;
@@ -101,6 +117,9 @@ struct Best1700Hifi4Endpoint {
     bool request_sent, service_ready, tx_busy;
     bool paused;
     bool p65;
+    bool v2;
+    uint16_t v2_messages;
+    uint32_t records_size;
     const char *error;
     uint32_t fs_clients[FS_ENDPOINT_LIMIT];
     PeerReply replies[REPLY_LIMIT];
@@ -186,6 +205,12 @@ static uint32_t ring_bytes(uint32_t num)
     return QEMU_ALIGN_UP(16 * num + 2 * (num + 3), 8) + 8 * num + 6;
 }
 
+/* Resource-table vdev/vring/config offsets are expressed in the 3.x layout. */
+static uint32_t rsc_field(const Best1700Hifi4Endpoint *s, uint32_t offset)
+{
+    return offset + (s->v2 ? RMT_V2_RSC_SHIFT : 0);
+}
+
 static void schedule(Best1700Hifi4Endpoint *s)
 {
     if (s->started && !s->paused && !s->error) {
@@ -211,7 +236,7 @@ static void notify_ring(Best1700Hifi4Endpoint *s, unsigned ring)
      * These are not queue indices: a vdev typically takes ID 0, leaving
      * IDs 1 and 2 for its rings. A wrong ID can strand an asynchronous
      * reply until an unrelated guest transmission happens to wake RX. */
-    if (!read32(s, s->rsc + 0x70 + ring * 20, &id)) {
+    if (!read32(s, s->rsc + rsc_field(s, 0x70) + ring * 20, &id)) {
         return;
     }
     if (id != UINT32_MAX && id > 0xff) {
@@ -227,18 +252,48 @@ static uint32_t peer_channel(const Best1700Hifi4Endpoint *s)
     return s->cfg.peer_channels + (s->p65 ? P65_CHANNEL_OFFSET : 0);
 }
 
+/* 4.x: append one zero-length message to the DSP-owned channel 0 ring. */
+static bool send_rmt_v2(Best1700Hifi4Endpoint *s, uint32_t token)
+{
+    uint8_t state[4], message[RMT_V2_MSG_SIZE] = { 0 };
+    uint16_t rd, wr, next;
+    if (!read_mem(s, s->cfg.peer_channels, state, sizeof(state))) {
+        return false;
+    }
+    rd = lduw_le_p(state);
+    wr = lduw_le_p(state + 2);
+    if (rd >= s->v2_messages || wr >= s->v2_messages) {
+        fail(s, "guest IPC ring index is invalid");
+        return false;
+    }
+    next = (wr + 1) % s->v2_messages;
+    if (next == rd) {
+        return false; /* Ring full: keep the token queued. */
+    }
+    stl_le_p(message + 8, token);
+    return write_mem(s, s->cfg.peer_records + wr * RMT_V2_MSG_SIZE,
+                     message, sizeof(message)) &&
+           write16(s, s->cfg.peer_channels + 2, next);
+}
+
 static void send_token(Best1700Hifi4Endpoint *s)
 {
     uint8_t record[RECORD_SIZE] = { 0 };
     if (s->tx_busy || !s->token_count || s->error) {
         return;
     }
-    /* Zero-length IPC messages carry the notification in the data field. */
-    stl_le_p(record + 8, s->tokens[s->token_head]);
-    record[16] = 1;
-    if (!write_mem(s, s->cfg.peer_records, record, sizeof(record)) ||
-        !write32(s, peer_channel(s) + 4, s->cfg.peer_records)) {
-        return;
+    if (s->v2) {
+        if (!send_rmt_v2(s, s->tokens[s->token_head])) {
+            return;
+        }
+    } else {
+        /* Zero-length IPC messages carry the notification in the data field. */
+        stl_le_p(record + 8, s->tokens[s->token_head]);
+        record[16] = 1;
+        if (!write_mem(s, s->cfg.peer_records, record, sizeof(record)) ||
+            !write32(s, peer_channel(s) + 4, s->cfg.peer_records)) {
+            return;
+        }
     }
     s->token_head = (s->token_head + 1) % TOKEN_LIMIT;
     s->token_count--;
@@ -246,6 +301,26 @@ static void send_token(Best1700Hifi4Endpoint *s)
     s->pending |= DSP_IND;
     s->ipc_tx++;
     update_irq(s);
+}
+
+/* 4.x: the AP reads only the channel-0 ring state published through the
+ * mailbox; the DSP configuration itself stays in the image. */
+static bool publish_rmt_v2(Best1700Hifi4Endpoint *s, const uint8_t *rsc,
+                           const uint8_t *zero, uint32_t buffer_bytes)
+{
+    Hifi4Config *c = &s->cfg;
+    uint8_t states[RMT_V2_STATE_SIZE * 2] = { 0 };
+    g_autofree uint8_t *messages = g_malloc0(s->records_size);
+
+    stw_le_p(states + 6, s->v2_messages);
+    stl_le_p(states + 8, c->peer_records);
+    stl_le_p(states + 0x10, c->resource_table);
+    stl_le_p(states + 0x14, c->resource_table + c->resource_size);
+    return write_mem(s, c->vring, zero, buffer_bytes) &&
+           write_mem(s, c->peer_records, messages, s->records_size) &&
+           write_mem(s, c->peer_channels, states, sizeof(states)) &&
+           write_mem(s, c->resource_table, rsc, c->resource_size) &&
+           write32(s, c->mailbox_dsp, c->peer_channels);
 }
 
 static bool publish_peer(Best1700Hifi4Endpoint *s)
@@ -258,6 +333,7 @@ static bool publish_peer(Best1700Hifi4Endpoint *s)
                             c->vring_num * c->buffer_size;
     g_autofree uint8_t *zero = g_malloc0(buffer_bytes);
     uint8_t *resource = rsc + (s->rsc - c->resource_table);
+    bool published;
 
     memcpy(config, s->config_template, sizeof(config));
     stl_le_p(config + 4, c->mailbox_ap);
@@ -283,27 +359,41 @@ static bool publish_peer(Best1700Hifi4Endpoint *s)
         channels[0x33] = 1;
     }
 
-    /* The peer advertises one RPMsg vdev. The AP owns ring 1 and DRIVER_OK. */
-    stl_le_p(resource + 0x10, 0x48);
-    stl_le_p(resource + 0x48, 3);
-    stl_le_p(resource + 0x4c, 7);
-    stl_le_p(resource + 0x50, UINT32_MAX);
-    stl_le_p(resource + 0x54, c->features);
-    stl_le_p(resource + 0x58, 0);
-    stl_le_p(resource + 0x5c, 0x40);
-    resource[0x60] = 0;
-    resource[0x61] = 2;
-    stl_le_p(resource + 0x64, c->vring);
-    stl_le_p(resource + 0x68, 8);
-    stl_le_p(resource + 0x6c, c->vring_num);
-    stl_le_p(resource + 0x70, UINT32_MAX);
-    stl_le_p(resource + 0x90, c->buffer_size);
-    if (!write_mem(s, c->vring, zero, buffer_bytes) ||
-        !write_mem(s, c->peer_config, config, s->p65 ? P65_CFG_SIZE : CFG_SIZE) ||
-        !write_mem(s, c->peer_channels, channels,
-                   s->p65 ? P65_CHANNEL_SIZE * 2 : sizeof(channels)) ||
-        !write_mem(s, c->resource_table, rsc, c->resource_size) ||
-        !write32(s, c->mailbox_dsp, c->peer_config)) {
+    /* The peer advertises one RPMsg vdev. The AP owns ring 1 and DRIVER_OK.
+     * The 4.x image template already carries its offset table. */
+    if (!s->v2) {
+        stl_le_p(resource + 0x10, 0x48);
+    }
+    stl_le_p(resource + rsc_field(s, 0x48), 3);
+    stl_le_p(resource + rsc_field(s, 0x4c), 7);
+    stl_le_p(resource + rsc_field(s, 0x50), UINT32_MAX);
+    stl_le_p(resource + rsc_field(s, 0x54), c->features);
+    stl_le_p(resource + rsc_field(s, 0x58), 0);
+    stl_le_p(resource + rsc_field(s, 0x5c), 0x40);
+    resource[rsc_field(s, 0x60)] = 0;
+    resource[rsc_field(s, 0x61)] = 2;
+    stl_le_p(resource + rsc_field(s, 0x64), c->vring);
+    stl_le_p(resource + rsc_field(s, 0x68), 8);
+    stl_le_p(resource + rsc_field(s, 0x6c), c->vring_num);
+    stl_le_p(resource + rsc_field(s, 0x70), UINT32_MAX);
+    stl_le_p(resource + rsc_field(s, 0x90), c->buffer_size);
+    if (s->v2) {
+        /* 4.x config names each side's buffer area: ring, then buffers. */
+        stl_le_p(resource + rsc_field(s, 0x9c),
+                 c->vring + QEMU_ALIGN_UP(ring_bytes(c->vring_num), 8));
+        stl_le_p(resource + rsc_field(s, 0xa0), 0);
+        published = publish_rmt_v2(s, rsc, zero, buffer_bytes);
+    } else {
+        published =
+            write_mem(s, c->vring, zero, buffer_bytes) &&
+            write_mem(s, c->peer_config, config,
+                      s->p65 ? P65_CFG_SIZE : CFG_SIZE) &&
+            write_mem(s, c->peer_channels, channels,
+                      s->p65 ? P65_CHANNEL_SIZE * 2 : sizeof(channels)) &&
+            write_mem(s, c->resource_table, rsc, c->resource_size) &&
+            write32(s, c->mailbox_dsp, c->peer_config);
+    }
+    if (!published) {
         return false;
     }
     s->published = true;
@@ -325,7 +415,8 @@ static int get_descriptor(Best1700Hifi4Endpoint *s, unsigned ring,
     uint32_t base, num, align;
     uint16_t count;
     uint64_t data;
-    if (!read_mem(s, s->rsc + 0x64 + ring * 20, rsc, sizeof(rsc))) {
+    if (!read_mem(s, s->rsc + rsc_field(s, 0x64) + ring * 20,
+                  rsc, sizeof(rsc))) {
         return -1;
     }
     base = ldl_le_p(rsc);
@@ -708,40 +799,87 @@ static void receive_rpmsg(Best1700Hifi4Endpoint *s)
     }
 }
 
+/* Returns false once a control token has ended this transport instance. */
+static bool receive_token(Best1700Hifi4Endpoint *s, uint32_t length,
+                          uint32_t token)
+{
+    if (length != 0 || (token & 0xffffff00u) != s->cfg.notify_mask) {
+        s->unsupported++;
+    } else if (token == s->cfg.panic_token) {
+        fail(s, "guest reported a peer panic");
+        return false;
+    } else if (token == s->cfg.reset_token) {
+        /* A reset request invalidates the transport until reset release. */
+        best1700_hifi4_reset(s);
+        return false;
+    }
+    s->ipc_rx++;
+    return true;
+}
+
+/* 4.x: consume the AP's channel 0 ring and publish the DSP read index. */
+static bool receive_rmt_v2(Best1700Hifi4Endpoint *s, uint32_t state)
+{
+    uint8_t raw[RMT_V2_MSG_SIZE];
+    uint32_t list;
+    uint16_t rd, wr, count;
+    if ((state & 3) || state > UINT32_MAX - RMT_V2_STATE_SIZE ||
+        !read_mem(s, state, raw, sizeof(raw))) {
+        fail(s, "guest IPC configuration pointer is invalid");
+        return false;
+    }
+    rd = lduw_le_p(raw);
+    wr = lduw_le_p(raw + 2);
+    count = lduw_le_p(raw + 6);
+    list = ldl_le_p(raw + 8);
+    if (count < 2 || count > RMT_V2_MSG_LIMIT || rd >= count || wr >= count ||
+        !list || (list & 3) ||
+        (uint64_t)list + count * RMT_V2_MSG_SIZE > UINT32_MAX) {
+        fail(s, "invalid guest IPC message list");
+        return false;
+    }
+    while (rd != wr) {
+        if (!read_mem(s, list + rd * RMT_V2_MSG_SIZE, raw, sizeof(raw)) ||
+            !receive_token(s, ldl_le_p(raw + 4), ldl_le_p(raw + 8))) {
+            return false;
+        }
+        rd = (rd + 1) % count;
+        if (!write16(s, state, rd)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void receive_ipc(Best1700Hifi4Endpoint *s)
 {
     uint32_t cfg, channels, node;
     if (!read32(s, s->cfg.mailbox_ap, &cfg) || !cfg) {
         return;
     }
-    if ((cfg & 3) || cfg > UINT32_MAX - CFG_SIZE ||
-        !read32(s, cfg + (s->p65 ? 0x38 : 0x3c), &channels) || !channels ||
-        (channels & 3) || channels > UINT32_MAX - 2 * CHANNEL_SIZE ||
-        !read32(s, channels + (s->p65 ? P65_CHANNEL_OFFSET : 0) + 4, &node)) {
-        fail(s, "guest IPC configuration pointer is invalid");
-        return;
-    }
-    for (unsigned i = 0; node; i++) {
-        uint8_t raw[RECORD_SIZE];
-        uint32_t token;
-        if (i == 32 || (node & 3) || !read_mem(s, node, raw, sizeof(raw))) {
-            fail(s, "invalid guest IPC message list");
+    if (s->v2) {
+        if (!receive_rmt_v2(s, cfg)) {
             return;
         }
-        token = ldl_le_p(raw + 8);
-        if (ldl_le_p(raw + 4) != 0 ||
-            (token & 0xffffff00u) != s->cfg.notify_mask) {
-            s->unsupported++;
-        } else if (token == s->cfg.panic_token) {
-            fail(s, "guest reported a peer panic");
-            return;
-        } else if (token == s->cfg.reset_token) {
-            /* A reset request invalidates the transport until reset release. */
-            best1700_hifi4_reset(s);
+    } else {
+        if ((cfg & 3) || cfg > UINT32_MAX - CFG_SIZE ||
+            !read32(s, cfg + (s->p65 ? 0x38 : 0x3c), &channels) || !channels ||
+            (channels & 3) || channels > UINT32_MAX - 2 * CHANNEL_SIZE ||
+            !read32(s, channels + (s->p65 ? P65_CHANNEL_OFFSET : 0) + 4, &node)) {
+            fail(s, "guest IPC configuration pointer is invalid");
             return;
         }
-        s->ipc_rx++;
-        node = ldl_le_p(raw);
+        for (unsigned i = 0; node; i++) {
+            uint8_t raw[RECORD_SIZE];
+            if (i == 32 || (node & 3) || !read_mem(s, node, raw, sizeof(raw))) {
+                fail(s, "invalid guest IPC message list");
+                return;
+            }
+            if (!receive_token(s, ldl_le_p(raw + 4), ldl_le_p(raw + 8))) {
+                return;
+            }
+            node = ldl_le_p(raw);
+        }
     }
     s->pending &= ~AP_IND;
     s->pending |= AP_DONE;
@@ -762,7 +900,8 @@ static void peer_tick(void *opaque)
     if (s->pending & DSP_DONE) {
         s->pending &= ~DSP_DONE;
         s->tx_busy = false;
-        if (!write32(s, peer_channel(s) + 4, 0)) {
+        /* 4.x: the AP advances the DSP ring's read index itself. */
+        if (!s->v2 && !write32(s, peer_channel(s) + 4, 0)) {
             return;
         }
     }
@@ -772,8 +911,8 @@ static void peer_tick(void *opaque)
     if (s->error || !s->started) {
         return;
     }
-    if (!read_mem(s, s->rsc + 0x60, status, sizeof(status)) ||
-        !read32(s, s->rsc + 0x78, &ring1)) {
+    if (!read_mem(s, s->rsc + rsc_field(s, 0x60), status, sizeof(status)) ||
+        !read32(s, s->rsc + rsc_field(s, 0x78), &ring1)) {
         return;
     }
     if (status[0] & 0xc0) {
@@ -862,13 +1001,15 @@ static bool in_range(uint32_t address, uint64_t length,
     return address >= base && (uint64_t)address + length <= (uint64_t)base + size;
 }
 
-static bool layout_disjoint(const Hifi4Config *c)
+static bool layout_disjoint(const Best1700Hifi4Endpoint *s)
 {
+    const Hifi4Config *c = &s->cfg;
     struct { uint32_t address; uint64_t size; } regions[] = {
         { c->mailbox_ap, 4 }, { c->mailbox_dsp, 4 },
-        { c->peer_config, CFG_SIZE },
-        { c->peer_channels, 2 * CHANNEL_SIZE },
-        { c->peer_records, 2 * 32 * RECORD_SIZE },
+        /* 4.x publishes no configuration copy; peer_config must be zero. */
+        { c->peer_config, s->v2 ? 0 : CFG_SIZE },
+        { c->peer_channels, s->v2 ? 2 * RMT_V2_STATE_SIZE : 2 * CHANNEL_SIZE },
+        { c->peer_records, s->records_size },
         { c->resource_table, c->resource_size },
         { c->vring, QEMU_ALIGN_UP(ring_bytes(c->vring_num), 8) +
                      c->vring_num * c->buffer_size },
@@ -893,6 +1034,44 @@ static bool valid_capability_message(const uint8_t *data, size_t size,
     return size == 20 && data[0] == 1 && data[1] == (response ? 16 : 0) &&
            lduw_le_p(data + 2) == size && data[4] == 16 &&
            data[5] == 0 && data[6] == 0;
+}
+
+/* The image's own hal_rmt_ipc_cfg selects its layout: 3.x keeps 0x00200002
+ * at +0x38; 4.x packs {wake lock, two channels, message total} at +0x0c. */
+static bool template_is_v2(const uint8_t *config)
+{
+    return ldl_le_p(config + 0x38) != 0x00200002 && config[0x0d] == 2 &&
+           lduw_le_p(config + 0x0e) >= 2;
+}
+
+/* 4.x template: +0x14 ring states, +0x18 message pool, +0x1c per-channel
+ * message counts (in the image), +0x28/+0x2c resource tables. */
+static bool load_rmt_v2(Best1700Hifi4Endpoint *s, const uint8_t *payload,
+                        size_t image_size, int64_t alias_delta,
+                        uint32_t dtcm_base, uint32_t dtcm_size)
+{
+    const uint8_t *t = s->config_template;
+    Hifi4Config *c = &s->cfg;
+    /* Loader section 0 starts right after the fixed header: image base. */
+    uint32_t counts = ldl_le_p(t + 0x1c) -
+                      (ldl_le_p(payload + 0x34) - LOADER_HEADER_SIZE);
+
+    if (ldl_le_p(t + 4) != c->mailbox_ap || ldl_le_p(t + 8) != c->mailbox_dsp ||
+        !ldl_le_p(t + 0x10) ||
+        (int64_t)ldl_le_p(t + 0x14) + alias_delta != c->peer_channels ||
+        (int64_t)ldl_le_p(t + 0x18) + alias_delta != c->peer_records ||
+        (int64_t)ldl_le_p(t + 0x28) + alias_delta != c->resource_table ||
+        (int64_t)ldl_le_p(t + 0x2c) + alias_delta !=
+            (int64_t)c->resource_table + c->resource_size ||
+        (counts & 1) || (uint64_t)counts + 4 > image_size) {
+        return false;
+    }
+    s->v2_messages = lduw_le_p(payload + counts);
+    s->records_size = s->v2_messages * RMT_V2_MSG_SIZE;
+    return s->v2_messages >= 2 && s->v2_messages <= RMT_V2_MSG_LIMIT &&
+           s->v2_messages <= lduw_le_p(t + 0x0e) &&
+           in_range(c->peer_records, s->records_size, dtcm_base, dtcm_size) &&
+           layout_disjoint(s);
 }
 
 static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
@@ -937,6 +1116,18 @@ static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
         return false;
     }
     g_strlcpy(c->service_name, name, sizeof(c->service_name));
+    if (qdict_haskey(dict, "layout")) {
+        const char *layout = qdict_get_try_str(dict, "layout");
+        if (!layout || strcmp(layout, RMT_V2_LAYOUT)) {
+            error_setg(errp, "unsupported HIFI4 endpoint layout");
+            return false;
+        }
+        s->v2 = true;
+        numeric_fields++;
+    }
+    /* 4.x message count comes from the image; two is the bound used until
+     * the template is parsed. */
+    s->records_size = s->v2 ? 2 * RMT_V2_MSG_SIZE : 2 * 32 * RECORD_SIZE;
 #define LOAD_FIELD(field) \
     if (!uint_field(dict, #field, &c->field, errp)) { return false; } \
     numeric_fields++;
@@ -1004,7 +1195,8 @@ static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
     if (c->vring_num < 2 || c->vring_num > 256 ||
         (c->vring_num & (c->vring_num - 1)) ||
         c->buffer_size < 64 || c->buffer_size > 4096 ||
-        (c->buffer_size & 3) || c->resource_size != RSC_SIZE * 2 ||
+        (c->buffer_size & 3) ||
+        c->resource_size != (s->v2 ? RMT_V2_RSC_SIZE : RSC_SIZE) * 2 ||
         c->timeout_ms < 100 || c->timeout_ms > 120000 ||
         !c->notify_mask || (c->notify_mask & 0xff) ||
         (c->start_token & 0xffffff00u) != c->notify_mask ||
@@ -1019,15 +1211,17 @@ static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
         !valid_capability_message(c->response, c->response_size, true) ||
         c->request_size + RPMSG_HEADER_SIZE > c->buffer_size ||
         c->response_size + RPMSG_HEADER_SIZE > c->buffer_size ||
-        !in_range(c->peer_config, CFG_SIZE, dtcm_base, dtcm_size) ||
-        !in_range(c->peer_channels, CHANNEL_SIZE * 2, dtcm_base, dtcm_size) ||
-        !in_range(c->peer_records, 2 * 32 * RECORD_SIZE, dtcm_base, dtcm_size) ||
+        (s->v2 ? c->peer_config != 0 :
+         !in_range(c->peer_config, CFG_SIZE, dtcm_base, dtcm_size)) ||
+        !in_range(c->peer_channels, s->v2 ? 2 * RMT_V2_STATE_SIZE :
+                  CHANNEL_SIZE * 2, dtcm_base, dtcm_size) ||
+        !in_range(c->peer_records, s->records_size, dtcm_base, dtcm_size) ||
         !in_range(c->resource_table, c->resource_size, dtcm_base, dtcm_size) ||
         !in_range(c->vring, QEMU_ALIGN_UP(ring_bytes(c->vring_num), 8) +
                    c->vring_num * c->buffer_size, dtcm_base, dtcm_size) ||
         !in_range(c->mailbox_ap, 4, dtcm_base, dtcm_size) ||
         !in_range(c->mailbox_dsp, 4, dtcm_base, dtcm_size) ||
-        !layout_disjoint(c)) {
+        !layout_disjoint(s)) {
         error_setg(errp, "HIFI4 endpoint memory layout or protocol bounds invalid");
         return false;
     }
@@ -1053,7 +1247,8 @@ static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
         (c->expected_reset_vector & 3) ||
         !digest_matches(payload, image_size,
                         qdict_get_try_str(dict, "payload_sha256")) ||
-        (uint64_t)c->image_config_offset + CFG_SIZE > image_size ||
+        (uint64_t)c->image_config_offset +
+            (s->v2 ? RMT_V2_CFG_SIZE : CFG_SIZE) > image_size ||
         (uint64_t)c->image_resource_offset + c->resource_size > image_size ||
         ldl_le_p(payload + 0x10) != c->expected_reset_vector ||
         ldl_le_p(payload + 0x18) - ldl_le_p(payload + 0x14) != itcm_size ||
@@ -1061,9 +1256,20 @@ static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
         error_setg(errp, "HIFI4 payload identity, reset vector or layout mismatch");
         return false;
     }
-    memcpy(s->config_template, payload + c->image_config_offset, CFG_SIZE);
+    memcpy(s->config_template, payload + c->image_config_offset,
+           s->v2 ? RMT_V2_CFG_SIZE : CFG_SIZE);
     alias_delta = (int64_t)dtcm_base - ldl_le_p(payload + 0x1c);
-    if (ldl_le_p(s->config_template + 0x38) != 0x00200002 ||
+    if (template_is_v2(s->config_template) != s->v2) {
+        error_setg(errp, "HIFI4 image IPC layout differs from the endpoint profile");
+        return false;
+    }
+    if (s->v2) {
+        if (!load_rmt_v2(s, payload, image_size, alias_delta,
+                         dtcm_base, dtcm_size)) {
+            error_setg(errp, "HIFI4 image IPC configuration format mismatch");
+            return false;
+        }
+    } else if (ldl_le_p(s->config_template + 0x38) != 0x00200002 ||
         ldl_le_p(s->config_template + 4) != c->mailbox_ap ||
         ldl_le_p(s->config_template + 8) != c->mailbox_dsp ||
         (int64_t)ldl_le_p(s->config_template + 0x3c) + alias_delta != c->peer_channels ||
@@ -1076,17 +1282,32 @@ static bool load_profile(Best1700Hifi4Endpoint *s, const char *profile,
     }
     s->resource_template = g_memdup2(payload + c->image_resource_offset,
                                     c->resource_size);
-    for (uint32_t i = 0; i < c->resource_size; i += RSC_SIZE) {
+    for (uint32_t i = 0; i < c->resource_size;
+         i += s->v2 ? RMT_V2_RSC_SIZE : RSC_SIZE) {
         uint8_t *table = s->resource_template + i;
-        uint8_t zero[0x4c] = { 0 };
-        if (ldl_le_p(table + 0x98) != c->version ||
-            ldl_le_p(table) != 1 || ldl_le_p(table + 4) != 1 ||
-            !ldl_le_p(table + 0x94) ||
-            memcmp(table + 0x48, zero, sizeof(zero))) {
-            error_setg(errp, "audio image RPTUN template format mismatch");
-            return false;
+        uint8_t zero[RMT_V2_RSC_CHANNEL - 1 - RMT_V2_RSC_VDEV] = { 0 };
+        uint32_t channel;
+        if (s->v2) {
+            /* Version/channel words follow the vdev, vrings and buffer config;
+             * the ver-1 header already lists the vdev at offset[0]. */
+            channel = table[RMT_V2_RSC_CHANNEL];
+            if (ldl_le_p(table + RMT_V2_RSC_VERSION) != c->version ||
+                ldl_le_p(table) != 1 || !ldl_le_p(table + 4) ||
+                ldl_le_p(table + 0x10) != RMT_V2_RSC_VDEV || !channel ||
+                memcmp(table + RMT_V2_RSC_VDEV, zero, sizeof(zero))) {
+                error_setg(errp, "audio image RPTUN template format mismatch");
+                return false;
+            }
+        } else {
+            channel = ldl_le_p(table + 0x94);
+            if (ldl_le_p(table + 0x98) != c->version ||
+                ldl_le_p(table) != 1 || ldl_le_p(table + 4) != 1 ||
+                !channel || memcmp(table + 0x48, zero, 0x4c)) {
+                error_setg(errp, "audio image RPTUN template format mismatch");
+                return false;
+            }
         }
-        if (ldl_le_p(table + 0x94) == c->channel_id) {
+        if (channel == c->channel_id) {
             if (s->rsc) {
                 error_setg(errp, "audio image repeats the RPTUN channel id");
                 return false;
@@ -1226,7 +1447,11 @@ void best1700_hifi4_reset(Best1700Hifi4Endpoint *s)
     rpc_frame(s, 2, 0, 0, NULL, 0);
     s->resets++;
     write32(s, s->cfg.mailbox_dsp, 0);
-    write32(s, peer_channel(s) + 4, 0);
+    if (s->v2) {
+        write32(s, s->cfg.peer_channels, 0); /* Ring indices restart at 0. */
+    } else {
+        write32(s, peer_channel(s) + 4, 0);
+    }
     update_irq(s);
 }
 
