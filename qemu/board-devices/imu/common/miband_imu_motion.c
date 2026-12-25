@@ -24,6 +24,7 @@ bool miband_imu_motion_parse(MiBandImuMotion *motion, const char *text,
                              Error **errp)
 {
     double values[6];
+    int64_t now;
     const char *cursor = text;
 
     for (unsigned i = 0; i < 6; i++) {
@@ -48,10 +49,14 @@ bool miband_imu_motion_parse(MiBandImuMotion *motion, const char *text,
         error_setg(errp, "motion has trailing data");
         return false;
     }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (motion->before_update) {
+        motion->before_update(motion, now);
+    }
     memcpy(motion->prev_accel, motion->accel, sizeof(motion->accel));
     memcpy(motion->prev_gyro, motion->gyro, sizeof(motion->gyro));
     motion->prev_updated_ns = motion->updated_ns;
-    motion->updated_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    motion->updated_ns = now;
     memcpy(motion->accel, values, sizeof(motion->accel));
     memcpy(motion->gyro, values + 3, sizeof(motion->gyro));
     motion->updates++;
@@ -179,7 +184,7 @@ int16_t miband_imu_counts(double value, double units_per_lsb)
 }
 
 static double motion_value(const MiBandImuMotion *motion, const double *latest,
-                           const double *previous, unsigned axis)
+                           const double *previous, unsigned axis, int64_t ns)
 {
     int64_t interval = motion->updated_ns - motion->prev_updated_ns;
     double fraction;
@@ -187,20 +192,33 @@ static double motion_value(const MiBandImuMotion *motion, const double *latest,
     if (motion->updates < 2 || interval <= 0 || interval > INTERPOLATE_MAX_NS) {
         return latest[axis];
     }
-    fraction = (double)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - motion->updated_ns) /
-               interval;
+    fraction = (double)(ns - motion->updated_ns) / interval;
     fraction = fraction < 0 ? 0 : fraction > 1 ? 1 : fraction;
     return previous[axis] + (latest[axis] - previous[axis]) * fraction;
 }
 
+double miband_imu_accel_mg_at(const MiBandImuMotion *motion, unsigned axis,
+                              int64_t ns)
+{
+    return motion_value(motion, motion->accel, motion->prev_accel, axis, ns) *
+           1000.0 / MIBAND_IMU_STANDARD_GRAVITY;
+}
+
+double miband_imu_gyro_mdps_at(const MiBandImuMotion *motion, unsigned axis,
+                               int64_t ns)
+{
+    return motion_value(motion, motion->gyro, motion->prev_gyro, axis, ns) *
+           180000.0 / G_PI;
+}
+
 double miband_imu_accel_mg(const MiBandImuMotion *motion, unsigned axis)
 {
-    return motion_value(motion, motion->accel, motion->prev_accel, axis) *
-           1000.0 / MIBAND_IMU_STANDARD_GRAVITY;
+    return miband_imu_accel_mg_at(motion, axis,
+                                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 double miband_imu_gyro_mdps(const MiBandImuMotion *motion, unsigned axis)
 {
-    return motion_value(motion, motion->gyro, motion->prev_gyro, axis) *
-           180000.0 / G_PI;
+    return miband_imu_gyro_mdps_at(motion, axis,
+                                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }

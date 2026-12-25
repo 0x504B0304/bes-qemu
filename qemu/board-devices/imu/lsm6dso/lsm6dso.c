@@ -8,6 +8,7 @@
 #include "qemu/host-utils.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/ssi/ssi.h"
@@ -82,7 +83,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Lsm6dsoState, LSM6DSO)
 
 #define FIFO_WORDS          512
 #define TIMESTAMP_LSB_NS    25000
-#define MAX_CATCH_UP_NS     (500 * SCALE_MS)
+#define NS_PER_MHZ_CYCLE    1000000000000ULL
+
+/* One-based ticks at epoch + ceil(tick * 10^12 / rate_mHz). */
+typedef struct SampleClock {
+    int64_t epoch;
+    uint64_t ticks;
+    uint32_t rate;
+} SampleClock;
 
 enum { SENSOR_XL, SENSOR_G, SENSOR_COUNT };
 
@@ -98,10 +106,13 @@ struct Lsm6dsoState {
     uint8_t sensor_hub[128];
     uint8_t pages[16][256];
 
-    /* SPI transaction */
+    /* SPI transaction; snapshot_next == 0 means no pending group. */
     unsigned frame;
     uint8_t address;
     bool reading;
+    uint8_t snapshot[6];
+    uint8_t snapshot_next;
+    uint64_t snapshot_overruns;
 
     /* FIFO */
     Lsm6dsoWord fifo[FIFO_WORDS];
@@ -113,7 +124,9 @@ struct Lsm6dsoState {
 
     /* sampling */
     QEMUTimer *timer;
-    int64_t next_ns[SENSOR_COUNT];
+    SampleClock output[SENSOR_COUNT];
+    SampleClock batch;
+    uint32_t bdr[SENSOR_COUNT];
     unsigned batch_phase[SENSOR_COUNT];
     int64_t timestamp_base_ns;
     MiBandImuMotion motion;
@@ -124,7 +137,7 @@ struct Lsm6dsoState {
     uint32_t irq_pin;
 
     uint64_t samples, fifo_words, fifo_overruns;
-    uint32_t accel_odr_mhz, gyro_odr_mhz;
+    uint64_t timer_wakeups, int1_assertions;
 };
 
 /* ODR/BDR codes 1..10 share one table; code 11 is 1.6 Hz (XL only). */
@@ -205,6 +218,11 @@ static uint8_t lsm6dso_fifo_status2(Lsm6dsoState *s)
     return value;
 }
 
+static bool lsm6dso_irq_active(Lsm6dsoState *s)
+{
+    return s->int1_level ^ !!(s->regs[REG_CTRL3_C] & CTRL3_H_LACTIVE);
+}
+
 static void lsm6dso_update_irq(Lsm6dsoState *s)
 {
     uint8_t ctrl = s->regs[REG_INT1_CTRL];
@@ -219,6 +237,7 @@ static void lsm6dso_update_irq(Lsm6dsoState *s)
     bool level = active ^ !!(s->regs[REG_CTRL3_C] & CTRL3_H_LACTIVE);
 
     if (level != s->int1_level) {
+        s->int1_assertions += active;
         s->int1_level = level;
         qemu_set_irq(s->int1, level);
     }
@@ -229,10 +248,11 @@ static void lsm6dso_pulse_drdy(Lsm6dsoState *s, uint8_t mask)
     /* Pulsed data-ready is ~75 us on hardware; the AP GPIO bank only
      * latches edges, so an immediate assert/release is equivalent. */
     if (!(s->regs[REG_COUNTER_BDR1] & COUNTER_BDR_PULSED) ||
-        !(s->regs[REG_INT1_CTRL] & mask)) {
+        !(s->regs[REG_INT1_CTRL] & mask) || lsm6dso_irq_active(s)) {
         return;
     }
     bool low = s->regs[REG_CTRL3_C] & CTRL3_H_LACTIVE;
+    s->int1_assertions++;
     qemu_set_irq(s->int1, !low);
     qemu_set_irq(s->int1, s->int1_level);
 }
@@ -240,6 +260,7 @@ static void lsm6dso_pulse_drdy(Lsm6dsoState *s, uint8_t mask)
 static void lsm6dso_fifo_clear(Lsm6dsoState *s)
 {
     s->fifo_head = s->fifo_count = 0;
+    s->tag_count = 0;
     s->fifo_overrun = false;
     s->timestamp_decimation = 0;
     memset(&s->fifo_out, 0, sizeof(s->fifo_out));
@@ -269,16 +290,16 @@ static void lsm6dso_fifo_push(Lsm6dsoState *s, uint8_t sensor_tag,
     s->fifo_words++;
 }
 
-static uint32_t lsm6dso_timestamp(Lsm6dsoState *s)
+static uint32_t lsm6dso_timestamp(Lsm6dsoState *s, int64_t ns)
 {
     if (!(s->regs[REG_CTRL10_C] & CTRL10_TIMESTAMP_EN)) {
         return 0;
     }
-    return (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->timestamp_base_ns) /
-           TIMESTAMP_LSB_NS;
+    return MAX(ns - s->timestamp_base_ns, 0) / TIMESTAMP_LSB_NS;
 }
 
-static void lsm6dso_encode(Lsm6dsoState *s, unsigned sensor, uint8_t out[6])
+static void lsm6dso_encode(Lsm6dsoState *s, unsigned sensor,
+                            int64_t ns, uint8_t out[6])
 {
     for (unsigned axis = 0; axis < 3; axis++) {
         int16_t value;
@@ -290,62 +311,207 @@ static void lsm6dso_encode(Lsm6dsoState *s, unsigned sensor, uint8_t out[6])
             if (fs == 1 && (s->regs[REG_CTRL8_XL] & CTRL8_XL_FS_MODE)) {
                 lsb = fs_mg[0];             /* XL_FS_MODE: 01 means +-2 g */
             }
-            value = miband_imu_counts(miband_imu_accel_mg(&s->motion, axis), lsb);
+            value = miband_imu_counts(
+                miband_imu_accel_mg_at(&s->motion, axis, ns), lsb);
         } else {
             static const double fs_mdps[] = { 8.75, 17.5, 35.0, 70.0 };
             uint8_t ctrl2 = s->regs[REG_CTRL2_G];
             double lsb = (ctrl2 & 2) ? 4.375 : fs_mdps[(ctrl2 >> 2) & 3];
-            value = miband_imu_counts(miband_imu_gyro_mdps(&s->motion, axis), lsb);
+            value = miband_imu_counts(
+                miband_imu_gyro_mdps_at(&s->motion, axis, ns), lsb);
         }
         stw_le_p(out + axis * 2, value);
     }
 }
 
-static void lsm6dso_sample(Lsm6dsoState *s, unsigned sensor, bool *batched)
+/*
+ * Split before multiplying: even the fastest rate must work after hours
+ * of uptime. A late host callback never becomes the new clock origin.
+ */
+static uint64_t sample_clock_due(const SampleClock *c, int64_t now)
 {
-    uint8_t data[6];
-    uint32_t odr = lsm6dso_odr_mhz(s, sensor);
-    uint32_t bdr = lsm6dso_bdr_mhz(s, sensor);
+    uint64_t ns = MAX(now - c->epoch, 0);
 
-    lsm6dso_encode(s, sensor, data);
-    memcpy(s->regs + (sensor == SENSOR_XL ? REG_OUTX_L_A : REG_OUTX_L_G), data, 6);
-    s->regs[REG_STATUS] |= sensor == SENSOR_XL ? STATUS_XLDA : STATUS_GDA;
-    s->samples++;
-    lsm6dso_pulse_drdy(s, sensor == SENSOR_XL ? INT1_DRDY_XL : INT1_DRDY_G);
+    if (!c->rate) {
+        return 0;
+    }
 
-    if (!bdr || !lsm6dso_fifo_collecting(s)) {
-        return;
-    }
-    /* Batch every ODR/BDR-th sample (BDR above ODR batches every one). */
-    unsigned ratio = MAX(1, (odr + bdr / 2) / bdr);
-    if (s->batch_phase[sensor]++ % ratio) {
-        return;
-    }
-    if (!*batched) {
-        unsigned decimation = (s->regs[REG_FIFO_CTRL4] >> 6) & 3;
-        static const unsigned every[] = { 0, 1, 8, 32 };
-        if (decimation && s->timestamp_decimation++ % every[decimation] == 0) {
-            uint8_t ts[6] = { 0 };
-            stl_le_p(ts, lsm6dso_timestamp(s));
-            lsm6dso_fifo_push(s, TAG_TIMESTAMP, ts);
-        }
-        *batched = true;
-    }
-    lsm6dso_fifo_push(s, sensor == SENSOR_XL ? TAG_ACCEL : TAG_GYRO, data);
+    return ns / NS_PER_MHZ_CYCLE * c->rate +
+           ns % NS_PER_MHZ_CYCLE * c->rate / NS_PER_MHZ_CYCLE;
 }
 
+static int64_t sample_clock_time(const SampleClock *c, uint64_t tick)
+{
+    return c->epoch + tick / c->rate * NS_PER_MHZ_CYCLE +
+           DIV_ROUND_UP(tick % c->rate * NS_PER_MHZ_CYCLE, c->rate);
+}
+
+/*
+ * The fastest enabled BDR defines FIFO slots. Slower streams use a phase
+ * accumulator, not a rounded integer divider (e.g. 26 Hz -> 12.5 Hz).
+ */
+static uint64_t batch_count(Lsm6dsoState *s, unsigned sensor, uint64_t slots)
+{
+    uint32_t rate = s->batch.rate;
+    uint64_t phase = s->batch_phase[sensor] + slots % rate * s->bdr[sensor];
+
+    s->batch_phase[sensor] = phase % rate;
+    return slots / rate * s->bdr[sensor] + phase / rate;
+}
+
+static uint64_t timestamp_count(Lsm6dsoState *s, uint64_t slots)
+{
+    static const unsigned every[] = { 0, 1, 8, 32 };
+    unsigned n = every[s->regs[REG_FIFO_CTRL4] >> 6];
+    unsigned phase = s->timestamp_decimation;
+
+    if (!n || !(s->regs[REG_CTRL10_C] & CTRL10_TIMESTAMP_EN)) {
+        return 0;
+    }
+    s->timestamp_decimation = (phase + slots) % n;
+    /*
+     * Slot zero carries a timestamp. Count multiples of n in the
+     * half-open interval [phase, phase + slots).
+     */
+    return DIV_ROUND_UP(phase + slots, n) - DIV_ROUND_UP(phase, n);
+}
+
+/*
+ * Each slot contributes at least one word. Beyond one FIFO depth the head
+ * of a continuous stream is guaranteed to be overwritten; in stop mode
+ * the tail is guaranteed to be rejected. Account for it without encoding
+ * any unobservable words. The retained slots still use the normal ring.
+ */
+static void lsm6dso_skip_slots(Lsm6dsoState *s, uint64_t slots)
+{
+    uint64_t words = timestamp_count(s, slots);
+    unsigned space = lsm6dso_fifo_capacity(s) - s->fifo_count;
+    uint64_t lost;
+
+    for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+        words += batch_count(s, i, slots);
+    }
+    lost = words > space ? words - space : 0;
+    s->fifo_count += words - lost;
+    s->fifo_words += lsm6dso_fifo_mode(s) == 1 ? words - lost : words;
+    s->fifo_overruns += lost;
+    s->fifo_overrun |= lost != 0;
+    s->tag_count += slots;
+    s->batch.ticks += slots;
+}
+
+static void lsm6dso_batch(Lsm6dsoState *s, uint64_t slots)
+{
+    unsigned capacity = lsm6dso_fifo_capacity(s);
+    uint64_t skip = slots > capacity ? slots - capacity : 0;
+    bool stop = lsm6dso_fifo_mode(s) == 1;
+
+    if (!stop && skip) {
+        lsm6dso_skip_slots(s, skip);
+    }
+    for (unsigned j = 0; j < slots - skip; j++) {
+        int64_t ns = sample_clock_time(&s->batch, ++s->batch.ticks);
+        uint8_t data[6] = { 0 };
+
+        if (timestamp_count(s, 1)) {
+            stl_le_p(data, lsm6dso_timestamp(s, ns));
+            lsm6dso_fifo_push(s, TAG_TIMESTAMP, data);
+        }
+        for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+            if (batch_count(s, i, 1)) {
+                uint8_t tag = i == SENSOR_XL ? TAG_ACCEL : TAG_GYRO;
+
+                lsm6dso_encode(s, i, ns, data);
+                lsm6dso_fifo_push(s, tag, data);
+            }
+        }
+        s->tag_count++;
+    }
+    if (stop && skip) {
+        lsm6dso_skip_slots(s, skip);
+    }
+}
+
+/*
+ * Materialize elapsed virtual time under the BQL. Output registers hold
+ * only the latest conversion. Never replay historical DRDY edges.
+ */
+static void lsm6dso_sync(Lsm6dsoState *s, int64_t now)
+{
+    uint8_t ready = 0;
+    uint64_t due = sample_clock_due(&s->batch, now);
+
+    if (due > s->batch.ticks) {
+        lsm6dso_batch(s, due - s->batch.ticks);
+    }
+    for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+        SampleClock *c = &s->output[i];
+        uint64_t ticks = sample_clock_due(c, now);
+
+        if (ticks > c->ticks) {
+            unsigned reg = i == SENSOR_XL ? REG_OUTX_L_A : REG_OUTX_L_G;
+            lsm6dso_encode(s, i, sample_clock_time(c, ticks), s->regs + reg);
+            s->samples += ticks - c->ticks;
+            c->ticks = ticks;
+            ready |= i == SENSOR_XL ? STATUS_XLDA : STATUS_GDA;
+        }
+    }
+    s->regs[REG_STATUS] |= ready;
+    lsm6dso_update_irq(s);
+    lsm6dso_pulse_drdy(s, ready);
+}
+
+/*
+ * A timer is only needed for a future INT1 edge. SPI, motion changes and
+ * diagnostics advance the same clocks on demand. While FIFO INT1 is held
+ * there is nothing to reassert until the guest acknowledges or drains it.
+ */
 static void lsm6dso_schedule(Lsm6dsoState *s)
 {
     int64_t next = INT64_MAX;
+    uint8_t ctrl = s->regs[REG_INT1_CTRL];
 
-    for (unsigned sensor = 0; sensor < SENSOR_COUNT; sensor++) {
-        if (lsm6dso_odr_mhz(s, sensor)) {
-            next = MIN(next, s->next_ns[sensor]);
+    if (!lsm6dso_irq_active(s)) {
+        for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+            SampleClock *c = &s->output[i];
+            uint8_t mask = i == SENSOR_XL ? INT1_DRDY_XL : INT1_DRDY_G;
+
+            if (c->rate && (ctrl & mask)) {
+                next = MIN(next, sample_clock_time(c, c->ticks + 1));
+            }
+        }
+        if (s->batch.rate) {
+            unsigned cap = lsm6dso_fifo_capacity(s);
+            unsigned wtm = lsm6dso_fifo_watermark(s);
+            unsigned target = UINT_MAX;
+
+            if ((ctrl & INT1_FIFO_TH) && wtm && wtm <= cap) {
+                target = wtm;
+            } else if (ctrl & INT1_FIFO_FULL) {
+                target = cap;
+            } else if (ctrl & INT1_FIFO_OVR) {
+                target = cap + 1;
+            }
+            if (target != UINT_MAX && target > s->fifo_count) {
+                /*
+                 * Conservative lower bound; a mixed slot can hold two
+                 * samples and a timestamp. Re-evaluate on early wake.
+                 */
+                unsigned max_words = !!s->bdr[0] + !!s->bdr[1] +
+                    !!((s->regs[REG_FIFO_CTRL4] >> 6) &&
+                       (s->regs[REG_CTRL10_C] & CTRL10_TIMESTAMP_EN));
+                unsigned need = target - s->fifo_count;
+                unsigned slots = DIV_ROUND_UP(need, max_words);
+                uint64_t tick = s->batch.ticks + slots;
+                next = MIN(next, sample_clock_time(&s->batch, tick));
+            }
         }
     }
     if (next == INT64_MAX) {
-        timer_del(s->timer);
-    } else {
+        if (timer_pending(s->timer)) {
+            timer_del(s->timer);
+        }
+    } else if (timer_expire_time_ns(s->timer) != next) {
         timer_mod(s->timer, next);
     }
 }
@@ -353,49 +519,43 @@ static void lsm6dso_schedule(Lsm6dsoState *s)
 static void lsm6dso_tick(void *opaque)
 {
     Lsm6dsoState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    bool batched = false;
 
-    for (unsigned sensor = 0; sensor < SENSOR_COUNT; sensor++) {
-        uint32_t odr = lsm6dso_odr_mhz(s, sensor);
-        int64_t period;
-
-        if (!odr || s->next_ns[sensor] > now) {
-            continue;
-        }
-        period = 1000000000000LL / odr;
-        lsm6dso_sample(s, sensor, &batched);
-        s->next_ns[sensor] += period;
-        if (s->next_ns[sensor] <= now - MAX_CATCH_UP_NS) {
-            /* After a long VM pause, resume cadence instead of bursting. */
-            s->next_ns[sensor] = now + period;
-        } else if (s->next_ns[sensor] <= now) {
-            s->next_ns[sensor] = now + 1;
-        }
-    }
-    if (batched) {
-        s->tag_count++;
-    }
-    lsm6dso_update_irq(s);
+    s->timer_wakeups++;
+    lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     lsm6dso_schedule(s);
 }
 
-static void lsm6dso_rates_changed(Lsm6dsoState *s)
+static void lsm6dso_before_motion(MiBandImuMotion *motion, int64_t now)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint32_t odr[SENSOR_COUNT] = {
-        lsm6dso_odr_mhz(s, SENSOR_XL), lsm6dso_odr_mhz(s, SENSOR_G),
-    };
-    uint32_t *published[SENSOR_COUNT] = { &s->accel_odr_mhz, &s->gyro_odr_mhz };
+    Lsm6dsoState *s = container_of(motion, Lsm6dsoState, motion);
 
-    for (unsigned sensor = 0; sensor < SENSOR_COUNT; sensor++) {
-        if (odr[sensor] && odr[sensor] != *published[sensor]) {
-            s->next_ns[sensor] = now + 1000000000000LL / odr[sensor];
-            s->batch_phase[sensor] = 0;
-        }
-        *published[sensor] = odr[sensor];
-    }
+    lsm6dso_sync(s, now);
     lsm6dso_schedule(s);
+}
+
+static void lsm6dso_rates_changed(Lsm6dsoState *s, int64_t now)
+{
+    uint32_t fastest = 0;
+
+    for (unsigned i = 0; i < SENSOR_COUNT; i++) {
+        uint32_t odr = lsm6dso_odr_mhz(s, i);
+        uint32_t bdr = lsm6dso_fifo_collecting(s) ?
+                       MIN(odr, lsm6dso_bdr_mhz(s, i)) : 0;
+
+        if (odr != s->output[i].rate) {
+            s->output[i] = (SampleClock){ .epoch = now, .rate = odr };
+            s->regs[REG_STATUS] &= ~(i == SENSOR_XL ? STATUS_XLDA : STATUS_GDA);
+        }
+        if (s->bdr[i] != bdr) {
+            s->batch_phase[i] = 0;
+            s->bdr[i] = bdr;
+        }
+        fastest = MAX(fastest, bdr);
+    }
+    if (fastest != s->batch.rate) {
+        s->batch = (SampleClock){ .epoch = now, .rate = fastest };
+        memset(s->batch_phase, 0, sizeof(s->batch_phase));
+    }
 }
 
 static void lsm6dso_registers_reset(Lsm6dsoState *s)
@@ -409,9 +569,12 @@ static void lsm6dso_registers_reset(Lsm6dsoState *s)
     s->regs[REG_CTRL3_C] = CTRL3_IF_INC;
     s->regs[REG_CTRL9_XL] = 0xe0;
     lsm6dso_fifo_clear(s);
-    s->tag_count = 0;
     s->timestamp_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    s->accel_odr_mhz = s->gyro_odr_mhz = 0;
+    memset(s->output, 0, sizeof(s->output));
+    memset(s->bdr, 0, sizeof(s->bdr));
+    s->batch = (SampleClock){ 0 };
+    memset(s->batch_phase, 0, sizeof(s->batch_phase));
+    s->snapshot_next = 0;
     timer_del(s->timer);
 }
 
@@ -444,6 +607,7 @@ static uint8_t lsm6dso_read(Lsm6dsoState *s, uint8_t reg)
 {
     uint8_t *bank = lsm6dso_bank(s);
     uint8_t value;
+    bool continuing;
 
     if (reg != REG_FUNC_CFG_ACCESS && bank == s->embedded) {
         if (reg == EMB_PAGE_VALUE && (s->embedded[EMB_PAGE_RW] & PAGE_READ)) {
@@ -457,17 +621,62 @@ static uint8_t lsm6dso_read(Lsm6dsoState *s, uint8_t reg)
         return s->sensor_hub[reg];
     }
 
+    /*
+     * Snapshot the addressed group on its first byte, even when starting
+     * in the middle. Repeated reads with IF_INC off are independent.
+     */
+    continuing = s->snapshot_next && s->snapshot_next == reg;
+    s->snapshot_next = 0;
     switch (reg) {
+    case REG_STATUS:
+        lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        lsm6dso_schedule(s);
+        return s->regs[REG_STATUS];
     case REG_FIFO_STATUS1:
+        lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        s->snapshot[0] = lsm6dso_fifo_status2(s);
+        s->snapshot_overruns = s->fifo_overruns;
+        s->snapshot_next = REG_FIFO_STATUS2;
+        lsm6dso_schedule(s);
         return s->fifo_count & 0xff;
     case REG_FIFO_STATUS2:
-        value = lsm6dso_fifo_status2(s);
-        s->fifo_overrun = false;             /* FIFO_OVR_LATCHED clears */
+        if (!continuing) {
+            lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
+        value = continuing ? s->snapshot[0] : lsm6dso_fifo_status2(s);
+        if (!continuing || s->snapshot_overruns == s->fifo_overruns) {
+            s->fifo_overrun = false;
+        }
         lsm6dso_update_irq(s);
+        lsm6dso_schedule(s);
         return value;
     case REG_TIMESTAMP0 ... REG_TIMESTAMP0 + 3:
-        return lsm6dso_timestamp(s) >> ((reg - REG_TIMESTAMP0) * 8);
+        if (!continuing) {
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            stl_le_p(s->snapshot, lsm6dso_timestamp(s, now));
+        }
+        if (reg < REG_TIMESTAMP0 + 3) {
+            s->snapshot_next = reg + 1;
+        }
+        return s->snapshot[reg - REG_TIMESTAMP0];
+    case REG_OUTX_L_G ... REG_OUTX_L_A + 5: {
+        bool xl = reg >= REG_OUTX_L_A;
+        unsigned base = xl ? REG_OUTX_L_A : REG_OUTX_L_G;
+
+        if (!continuing) {
+            lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            memcpy(s->snapshot, s->regs + base, 6);
+            s->regs[REG_STATUS] &= ~(xl ? STATUS_XLDA : STATUS_GDA);
+            lsm6dso_update_irq(s);
+            lsm6dso_schedule(s);
+        }
+        if (reg < base + 5) {
+            s->snapshot_next = reg + 1;
+        }
+        return s->snapshot[reg - base];
+    }
     case REG_FIFO_TAG:
+        lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         /* Reading the tag dequeues one word; X..Z then read its data. */
         if (s->fifo_count) {
             s->fifo_out = s->fifo[s->fifo_head];
@@ -477,25 +686,19 @@ static uint8_t lsm6dso_read(Lsm6dsoState *s, uint8_t reg)
         } else {
             memset(&s->fifo_out, 0, sizeof(s->fifo_out));
         }
+        lsm6dso_schedule(s);
         return s->fifo_out.bytes[0];
     case REG_FIFO_TAG + 1 ... REG_FIFO_Z_H:
         return s->fifo_out.bytes[reg - REG_FIFO_TAG];
     }
 
-    value = s->regs[reg];
-    if (reg >= REG_OUTX_L_A && reg <= REG_OUTX_L_A + 5) {
-        s->regs[REG_STATUS] &= ~STATUS_XLDA;
-        lsm6dso_update_irq(s);
-    } else if (reg >= REG_OUTX_L_G && reg <= REG_OUTX_L_G + 5) {
-        s->regs[REG_STATUS] &= ~STATUS_GDA;
-        lsm6dso_update_irq(s);
-    }
-    return value;
+    return s->regs[reg];
 }
 
 static void lsm6dso_write(Lsm6dsoState *s, uint8_t reg, uint8_t value)
 {
     uint8_t *bank = lsm6dso_bank(s);
+    int64_t now;
 
     if (reg != REG_FUNC_CFG_ACCESS && bank == s->embedded) {
         if (reg == EMB_PAGE_VALUE && (s->embedded[EMB_PAGE_RW] & PAGE_WRITE)) {
@@ -514,6 +717,12 @@ static void lsm6dso_write(Lsm6dsoState *s, uint8_t reg, uint8_t value)
         return;
     }
 
+    /*
+     * Charge elapsed time to the old configuration, including its range
+     * and timestamp origin, before applying a write.
+     */
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    lsm6dso_sync(s, now);
     switch (reg) {
     case REG_CTRL3_C:
         if (value & (CTRL3_SW_RESET | CTRL3_BOOT)) {
@@ -525,10 +734,19 @@ static void lsm6dso_write(Lsm6dsoState *s, uint8_t reg, uint8_t value)
         break;
     case REG_TIMESTAMP2:
         if (value == 0xaa) {
-            s->timestamp_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            s->timestamp_base_ns = now;
         }
+        lsm6dso_schedule(s);
         return;
+    case REG_CTRL10_C:
+        if ((s->regs[reg] ^ value) & CTRL10_TIMESTAMP_EN) {
+            s->timestamp_decimation = 0;
+        }
+        break;
     case REG_FIFO_CTRL4:
+        if ((s->regs[reg] ^ value) & 0xc0) {
+            s->timestamp_decimation = 0;
+        }
         if ((value & 7) == 0) {
             lsm6dso_fifo_clear(s);
         }
@@ -542,10 +760,23 @@ static void lsm6dso_write(Lsm6dsoState *s, uint8_t reg, uint8_t value)
     case REG_CTRL4_C:
     case REG_FIFO_CTRL3:
     case REG_FIFO_CTRL4:
-        lsm6dso_rates_changed(s);
+        lsm6dso_rates_changed(s, now);
+        break;
+    case REG_FIFO_CTRL1:
+    case REG_FIFO_CTRL2: {
+        unsigned cap = lsm6dso_fifo_capacity(s);
+        if (s->fifo_count > cap) {
+            if (lsm6dso_fifo_mode(s) != 1) {
+                unsigned excess = s->fifo_count - cap;
+                s->fifo_head = (s->fifo_head + excess) % FIFO_WORDS;
+            }
+            s->fifo_count = cap;
+        }
         break;
     }
+    }
     lsm6dso_update_irq(s);
+    lsm6dso_schedule(s);
 }
 
 static uint32_t lsm6dso_transfer(SSIPeripheral *dev, uint32_t tx)
@@ -554,6 +785,7 @@ static uint32_t lsm6dso_transfer(SSIPeripheral *dev, uint32_t tx)
     uint8_t rx = 0;
 
     if (s->frame++ == 0) {
+        s->snapshot_next = 0;
         s->reading = tx & 0x80;
         s->address = tx & 0x7f;
         return 0;
@@ -602,6 +834,16 @@ static void lsm6dso_realize(SSIPeripheral *dev, Error **errp)
     }
 }
 
+static void lsm6dso_get_counter(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    Lsm6dsoState *s = LSM6DSO(obj);
+
+    lsm6dso_sync(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    lsm6dso_schedule(s);
+    visit_type_uint64(v, name, opaque, errp);
+}
+
 static void lsm6dso_init(Object *obj)
 {
     Lsm6dsoState *s = LSM6DSO(obj);
@@ -609,14 +851,23 @@ static void lsm6dso_init(Object *obj)
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lsm6dso_tick, s);
     qdev_init_gpio_out(DEVICE(obj), &s->int1, 1);
     miband_imu_motion_init(&s->motion);
+    s->motion.before_update = lsm6dso_before_motion;
     miband_imu_motion_add_properties(obj, &s->motion);
-    object_property_add_uint64_ptr(obj, "samples", &s->samples, OBJ_PROP_FLAG_READ);
-    object_property_add_uint64_ptr(obj, "fifo-words", &s->fifo_words, OBJ_PROP_FLAG_READ);
-    object_property_add_uint64_ptr(obj, "fifo-overruns", &s->fifo_overruns,
+    object_property_add(obj, "samples", "uint64", lsm6dso_get_counter,
+                        NULL, NULL, &s->samples);
+    object_property_add(obj, "fifo-words", "uint64", lsm6dso_get_counter,
+                        NULL, NULL, &s->fifo_words);
+    object_property_add(obj, "fifo-overruns", "uint64", lsm6dso_get_counter,
+                        NULL, NULL, &s->fifo_overruns);
+    object_property_add_uint64_ptr(obj, "timer-wakeups", &s->timer_wakeups,
                                    OBJ_PROP_FLAG_READ);
-    object_property_add_uint32_ptr(obj, "accel-odr-mhz", &s->accel_odr_mhz,
+    object_property_add_uint64_ptr(obj, "int1-assertions", &s->int1_assertions,
                                    OBJ_PROP_FLAG_READ);
-    object_property_add_uint32_ptr(obj, "gyro-odr-mhz", &s->gyro_odr_mhz,
+    object_property_add_uint32_ptr(obj, "accel-odr-mhz",
+                                   &s->output[SENSOR_XL].rate,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "gyro-odr-mhz",
+                                   &s->output[SENSOR_G].rate,
                                    OBJ_PROP_FLAG_READ);
 }
 

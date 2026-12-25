@@ -8,10 +8,12 @@ Usage: test_imu_spi_qtest.py QEMU   (runs on Windows and POSIX)
 """
 import argparse
 import json
+import signal
 import socket
 import struct
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 SPI0 = 0x40007000
@@ -19,10 +21,12 @@ CR0, CR1, DATA = SPI0, SPI0 + 4, SPI0 + 8
 GPIO2 = 0x4008a000                      # pins 64..95
 GPIO_COMMON_ENABLE2 = 0x40085080 + 8
 G = 9.80665
+LSM = ('lsm6dso,id=board-imu,bus=miband-ap-spi0,'
+       'irq-target=/machine/gpio,irq-pin=71')
 
 
 class Machine:
-    def __init__(self, qemu, device):
+    def __init__(self, qemu, device, accel='qtest'):
         self.dir = tempfile.TemporaryDirectory()
         image = Path(self.dir.name) / 'synthetic-ap.bin'
         image.write_bytes(struct.pack('<II', 0x20010000, 0x0c0c0009) + b'\xfe\xe7' + bytes(4096))
@@ -31,13 +35,16 @@ class Machine:
             port = probe.getsockname()[1]
         self.proc = subprocess.Popen(
             [qemu, '-M', 'bes1503', '-kernel', str(image), '-display', 'none',
-             '-monitor', 'none', '-accel', 'qtest', '-qtest', 'stdio',
+             '-monitor', 'none', '-accel', accel, '-qtest', 'stdio',
              '-serial', 'none', '-serial', 'none',
              '-qmp', f'tcp:127.0.0.1:{port},server=on,wait=off',
              '-device', device],
             # The qtest protocol log goes to stderr; an unread pipe would block QEMU.
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        self.cmd('clock_step 0')
+        if accel == 'qtest':
+            self.cmd('clock_step 0')
+        else:
+            self.read32(CR0)
         self.qmp_sock = socket.create_connection(('127.0.0.1', port), timeout=10)
         self.qmp_file = self.qmp_sock.makefile('rwb')
         json.loads(self.qmp_file.readline())
@@ -84,7 +91,7 @@ class Machine:
     def step_ms(self, ms):
         self.cmd(f'clock_step {ms * 1_000_000}')
 
-    def transaction(self, tx, select=0):
+    def transaction(self, tx, select=0, after_first=None):
         """One CR1-framed transfer on SPI0; returns the received bytes."""
         self.write32(CR0, 0x00070100)                    # 8-bit frames
         self.write32(CR1, 0x02 | (select << 7))
@@ -92,6 +99,8 @@ class Machine:
         for byte in tx:
             self.write32(DATA, byte)
             rx.append(self.read32(DATA) & 0xff)
+            if len(rx) == 2 and after_first:
+                after_first()
         self.write32(CR1, select << 7)
         return rx
 
@@ -114,8 +123,7 @@ def gpio_pending(m, pin):
 
 
 def test_lsm6dso(qemu):
-    m = Machine(qemu, 'lsm6dso,id=board-imu,bus=miband-ap-spi0,'
-                      'irq-target=/machine/gpio,irq-pin=71')
+    m = Machine(qemu, LSM)
     try:
         reg = lambda r: m.transaction([0x80 | r, 0])[1]
         put = lambda r, v: m.transaction([r, v])
@@ -162,6 +170,209 @@ def test_lsm6dso(qemu):
         assert m.prop('samples') == before, 'sampling stops with ODR 0'
         put(0x12, 0x05)                  # SW_RESET restores defaults
         assert reg(0x07) == 0 and reg(0x12) == 0x04
+    finally:
+        m.close()
+
+
+def fifo(m, count):
+    data = bytes(m.transaction([0xf8] + [0] * (7 * count))[1:])
+    return [data[i:i + 7] for i in range(0, len(data), 7)]
+
+
+def test_lsm_batch_clock(qemu):
+    """One lazy advance vs frequent SPI polling, including motion changes."""
+    def run(poll):
+        m = Machine(qemu, LSM)
+        try:
+            m.transaction([0x19, 0x20])           # timestamp on
+            m.transaction([0x09, 0x34, 0x46])     # 104 XL + 52 G + timestamp
+            m.transaction([0x10, 0x40, 0x30])
+            m.motion(f'0 0 {G} 0 0 0')
+            for i in range(40):
+                m.step_ms(5)
+                if poll:
+                    m.transaction([0xba, 0, 0])
+                if i == 7:
+                    m.motion(f'{G} 0 0 0 0 0')
+                if i == 22:
+                    m.transaction([0x10, 0x40])   # no ODR phase shift
+            assert m.prop('samples') == 30
+            assert m.prop('fifo-words') == 50
+            words = fifo(m, 50)
+            assert m.prop('timer-wakeups') == 0
+            return words
+        finally:
+            m.close()
+
+    words = run(False)
+    assert words == run(True), 'batch results depend on guest polling'
+    data = iter(words)
+    x = []
+    for i in range(1, 21):
+        ts, xl = next(data), next(data)
+        assert ts[0] >> 3 == 4 and xl[0] >> 3 == 2
+        assert int.from_bytes(ts[1:5], 'little') == i * 40000 // 104
+        x.append(struct.unpack_from('<h', xl, 1)[0])
+        slot = [ts, xl]
+        if i % 2 == 0:
+            gyro = next(data)
+            assert gyro[0] >> 3 == 1
+            slot.append(gyro)
+        assert all(w[0] >> 1 & 3 == (i - 1) % 4 for w in slot)
+    assert x[:4] == [0] * 4 and 0 < x[4] < x[5] < x[6] < x[7] < x[8]
+
+
+def test_lsm_snapshots(qemu):
+    m = Machine(qemu, LSM)
+    try:
+        m.transaction([0x19, 0x20])
+        m.step_ms(6)                               # timestamp 240 -> 280
+        ts = m.transaction([0xc0, 0, 0, 0, 0], after_first=lambda: m.step_ms(1))
+        assert ts[1:] == [240, 0, 0, 0], ts
+        assert m.transaction([0xc1, 0])[1] == 1   # fresh CS
+        m.transaction([0x42, 0xaa])
+        assert m.transaction([0xc0, 0, 0])[1:] == [0, 0]
+        m.transaction([0x09, 4, 6])
+        m.transaction([0x10, 0x40])
+        m.step_ms(2461)                           # 255 words
+        def cross_tick():
+            m.step_ms(1)
+            assert m.prop('samples') == 256        # materialize mid-burst
+        status = m.transaction([0xba, 0, 0], after_first=cross_tick)
+        assert status[1:] == [255, 0]
+        assert m.transaction([0xba, 0, 0])[1:] == [0, 1]
+        def change_motion():
+            m.motion(f'{G} 0 0 0 0 0')
+            m.step_ms(10)
+            assert m.prop('samples') == 257
+        axes = m.transaction([0xa8] + [0] * 6, after_first=change_motion)[1:]
+        assert struct.unpack('<hhh', bytes(axes)) == (0, 0, round(1000 / 0.061))
+        assert m.transaction([0x9e, 0])[1] & 1, 'lost new DRDY'
+        m.transaction([0x0a, 0])
+        assert m.transaction([0xba, 0, 0])[1:] == [0, 0]
+    finally:
+        m.close()
+
+
+def test_lsm_irq_clock(qemu):
+    m = Machine(qemu, LSM)
+    try:
+        enable_gpio_irq(m, 71)
+        m.transaction([0x07, 5, 0, 2, 6])         # Band 10: five 26 Hz words
+        m.transaction([0x0d, 8])
+        m.transaction([0x10, 0x20])
+        m.step_ms(192)
+        assert not gpio_pending(m, 71)
+        m.step_ms(1)
+        assert gpio_pending(m, 71)
+        m.step_ms(807)
+        assert m.prop('timer-wakeups') == m.prop('int1-assertions') == 1
+        assert m.prop('samples') == 26
+        fifo(m, 26)
+        m.step_ms(193)
+        assert m.prop('timer-wakeups') == m.prop('int1-assertions') == 2
+        m.transaction([0x12, 5])
+        m.step_ms(500)
+        assert m.prop('timer-wakeups') == 2
+        m.transaction([0x0b, 0x80])                # pulsed DRDY, both sensors
+        m.transaction([0x0d, 3])
+        m.transaction([0x10, 0x20, 0x20])
+        m.step_ms(1000)
+        assert m.prop('int1-assertions') == 2 + 26
+    finally:
+        m.close()
+
+
+def test_lsm_long_stall(qemu):
+    """No interrupt routed: the next read accounts for a minute in one pass."""
+    for mode in (1, 6):
+        m = Machine(qemu, LSM)
+        try:
+            m.transaction([0x19, 0x20])
+            m.transaction([0x07, 16, 0x80, 0x0a, 0x40 | mode])
+            m.transaction([0x10, 0xa0])
+            m.step_ms(60000)
+            n = 60 * 6667
+            assert m.prop('samples') == n
+            assert m.prop('timer-wakeups') == 0
+            assert m.prop('fifo-overruns') == 2 * n - 16
+            assert m.prop('fifo-words') == (16 if mode == 1 else 2 * n)
+            assert m.transaction([0xba, 0, 0])[1:] == [16, 0xe8]
+            assert m.transaction([0xbb, 0])[1] == 0xa0
+            words = fifo(m, 16)
+            first = 1 if mode == 1 else n - 7
+            for i, word in enumerate(words[::2], first):
+                assert word[0] >> 3 == 4 and word[0] >> 1 & 3 == (i - 1) % 4
+                assert int.from_bytes(word[1:5], 'little') == i * 40000 // 6667
+        finally:
+            m.close()
+
+
+def test_lsm_fractional_batch(qemu):
+    """Skipped slots retain slower BDR and timestamp decimation phases."""
+    m = Machine(qemu, LSM)
+    try:
+        m.transaction([0x19, 0x20])
+        m.transaction([0x07, 32, 0x80, 0x12, 0x86])
+        m.transaction([0x10, 0x20, 0x20])
+        m.step_ms(4000)                           # 104 slots; retain 32 words
+        expected = []
+        for i in range(1, 105):
+            if i % 8 == 1:
+                expected.append((4, i))
+            expected.append((2, i))
+            if i * 25 // 52 != (i - 1) * 25 // 52:
+                expected.append((1, i))           # 12.5 Hz, not 13 Hz
+        assert m.prop('fifo-words') == len(expected) == 167
+        assert m.prop('fifo-overruns') == 135
+        for w, (tag, tick) in zip(fifo(m, 32), expected[-32:]):
+            assert w[0] >> 3 == tag and w[0] >> 1 & 3 == (tick - 1) % 4
+            if tag == 4:
+                assert int.from_bytes(w[1:5], 'little') == tick * 40000 // 26
+        m.transaction([0x0a, 0])                  # bypass, then restart
+        m.step_ms(1000)
+        m.transaction([0x0a, 0x86])
+        m.step_ms(39)
+        ts, xl = fifo(m, 2)
+        assert ts[0] >> 1 == 4 << 2 and xl[0] >> 1 == 2 << 2
+        assert int.from_bytes(ts[1:5], 'little') == 200000 + 40000 // 26
+    finally:
+        m.close()
+
+
+def test_lsm_mttcg(qemu):
+    """Use a real TCG vCPU and a stopped VM, not qtest virtual clock warping."""
+    m = Machine(qemu, LSM, 'tcg,thread=multi')
+    try:
+        m.qmp('stop')
+        m.transaction([0x19, 0x20])
+        m.transaction([0x07, 10, 0, 2, 0x46])
+        m.transaction([0x0d, 8])
+        m.transaction([0x42, 0xaa])
+        m.transaction([0x10, 0x20])
+        start = m.prop('virtual-ns')
+        m.qmp('cont')
+        if hasattr(signal, 'SIGSTOP'):
+            # Stall the host, not the VM clock, across the first watermark.
+            time.sleep(0.02)
+            m.proc.send_signal(signal.SIGSTOP)
+            try:
+                time.sleep(0.46)
+            finally:
+                m.proc.send_signal(signal.SIGCONT)
+            time.sleep(0.07)
+        else:
+            time.sleep(0.55)
+        m.qmp('stop')
+        elapsed = m.prop('virtual-ns') - start
+        count = elapsed * 26 // 1_000_000_000
+        assert 5 <= count <= 256, elapsed
+        assert m.prop('samples') == count and m.prop('fifo-words') == 2 * count
+        assert m.prop('timer-wakeups') == m.prop('int1-assertions') == 1
+        ts = fifo(m, 2 * count)[::2]
+        assert [int.from_bytes(w[1:5], 'little') for w in ts] == [
+            i * 40000 // 26 for i in range(1, count + 1)]
+        assert m.prop('virtual-ns') == start + elapsed
     finally:
         m.close()
 
@@ -277,7 +488,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('qemu')
     a = p.parse_args()
-    for test in (test_lsm6dso, test_bmi220, test_qmc6308, test_motion_interpolation):
+    for test in (test_lsm6dso, test_lsm_batch_clock, test_lsm_snapshots,
+                 test_lsm_irq_clock, test_lsm_long_stall,
+                 test_lsm_fractional_batch, test_lsm_mttcg,
+                 test_bmi220, test_qmc6308, test_motion_interpolation):
         test(a.qemu)
         print(f'{test.__name__}: ok')
 

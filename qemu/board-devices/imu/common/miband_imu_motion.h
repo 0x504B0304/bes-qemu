@@ -11,6 +11,8 @@
  * force in m/s^2 (gravity included, +Z up when flat) and angular rate in
  * rad/s. Each part converts this to its own full-scale encoding. */
 typedef struct MiBandImuMotion {
+    /* Lazy samplers must consume the old interpolation window first. */
+    void (*before_update)(struct MiBandImuMotion *motion, int64_t now);
     double accel[3];
     double gyro[3];
     uint64_t updates;
@@ -46,6 +48,10 @@ int16_t miband_imu_counts(double value, double units_per_lsb);
  * than held as steps; gaps over 100 ms are taken as steps. Rhythm-based
  * firmware features (pedometer) still need a guest clock that tracks wall
  * time: under icount sleep=off it drifts, see the "virtual-ns" property. */
+double miband_imu_accel_mg_at(const MiBandImuMotion *motion, unsigned axis,
+                              int64_t ns);
+double miband_imu_gyro_mdps_at(const MiBandImuMotion *motion, unsigned axis,
+                               int64_t ns);
 double miband_imu_accel_mg(const MiBandImuMotion *motion, unsigned axis);
 double miband_imu_gyro_mdps(const MiBandImuMotion *motion, unsigned axis);
 
